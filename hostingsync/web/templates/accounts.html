@@ -60,7 +60,8 @@
           {% endif %}
         </td>
         <td>
-          <a href="/servers/{{ server.id }}/accounts/{{ acct.username | urlencode }}" class="btn btn-sm btn-primary">Inspect</a>
+          {% set inspect_id = acct.primary_domain if server.auth.panel_type == "plesk" else acct.username %}
+          <a href="/servers/{{ server.id }}/accounts/{{ inspect_id | urlencode }}" class="btn btn-sm btn-primary">Inspect</a>
         </td>
       </tr>
       {% endfor %}

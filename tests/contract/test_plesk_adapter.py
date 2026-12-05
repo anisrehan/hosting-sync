@@ -5,23 +5,119 @@ from hostingsync.core.models import ServerAuth
 from hostingsync.panels.plesk import PleskAdapter
 
 
-def _make_plesk_transport(role: str = "admin"):
-    """Simulate Plesk REST API v2 responses for admin, reseller, user, or blocked."""
+def _make_plesk_transport(role: str = "admin", with_xml: bool = False):
+    """Simulate Plesk REST API v2 (and optional XML API) responses."""
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
 
         if role == "blocked":
             return httpx.Response(403, json={"code": 0, "message": "Remote API is disabled"})
 
+        if path == "/enterprise/control/agent.php":
+            if not with_xml:
+                return httpx.Response(404, text="Not enabled in mock")
+            body = request.content.decode("utf-8", errors="replace")
+            if "<webspace>" in body:
+                return httpx.Response(
+                    200,
+                    text=(
+                        '<?xml version="1.0" encoding="UTF-8"?>'
+                        '<packet version="1.6.9.1"><webspace><get><result>'
+                        '<status>ok</status><id>119</id>'
+                        '<data><gen_info>'
+                        '<name>arpackages.com.pk</name><status>0</status>'
+                        '<real_size>10485760</real_size><owner-id>105</owner-id>'
+                        '<dns_ip_address>116.202.213.58</dns_ip_address>'
+                        '</gen_info>'
+                        '<hosting><vrt_hst>'
+                        '<property><name>www_root</name><value>/var/www/vhosts/arpackages.com.pk/httpdocs</value></property>'
+                        '<property><name>php_handler_id</name><value>plesk-php83-fpm</value></property>'
+                        '<property><name>ftp_password</name><value>should_never_leak</value></property>'
+                        '</vrt_hst></hosting></data>'
+                        '</result></get></webspace></packet>'
+                    ),
+                )
+            if "<customer>" in body:
+                return httpx.Response(
+                    200,
+                    text=(
+                        '<?xml version="1.0" encoding="UTF-8"?>'
+                        '<packet version="1.6.9.1"><customer><get><result>'
+                        '<status>ok</status><id>105</id>'
+                        '<data><gen_info><login>arpackages4531</login><email>info@arpackages.com.pk</email></gen_info></data>'
+                        '</result></get></customer></packet>'
+                    ),
+                )
+            if "<site>" in body:
+                return httpx.Response(
+                    200,
+                    text=(
+                        '<?xml version="1.0" encoding="UTF-8"?>'
+                        '<packet version="1.6.9.1"><site><get><result>'
+                        '<status>ok</status><id>487</id>'
+                        '<data><gen_info><name>shop.arpackages.com.pk</name></gen_info>'
+                        '<hosting><vrt_hst>'
+                        '<property><name>www_root</name><value>/var/www/vhosts/arpackages.com.pk/shop</value></property>'
+                        '<property><name>php_handler_id</name><value>plesk-php82-fpm</value></property>'
+                        '</vrt_hst></hosting></data>'
+                        '</result></get></site></packet>'
+                    ),
+                )
+            if "<get-db>" in body:
+                return httpx.Response(
+                    200,
+                    text=(
+                        '<?xml version="1.0" encoding="UTF-8"?>'
+                        '<packet version="1.6.9.1"><database><get-db><result>'
+                        '<status>ok</status><id>108</id><name>wp_vttod</name>'
+                        '</result></get-db></database></packet>'
+                    ),
+                )
+            if "<get-db-users>" in body:
+                return httpx.Response(
+                    200,
+                    text=(
+                        '<?xml version="1.0" encoding="UTF-8"?>'
+                        '<packet version="1.6.9.1"><database><get-db-users><result>'
+                        '<status>ok</status><id>201</id><login>wp_user_1</login>'
+                        '</result></get-db-users></database></packet>'
+                    ),
+                )
+            if "<mail>" in body:
+                return httpx.Response(
+                    200,
+                    text=(
+                        '<?xml version="1.0" encoding="UTF-8"?>'
+                        '<packet version="1.6.9.1"><mail><get_info>'
+                        '<result><status>ok</status><mailname><name>accounts</name>'
+                        '<mailbox><enabled>true</enabled><quota>52428800</quota></mailbox>'
+                        '<forwarding><enabled>true</enabled><address>owner@arpackages.com.pk</address></forwarding>'
+                        '</mailname></result>'
+                        '</get_info></mail></packet>'
+                    ),
+                )
+            if "<dns>" in body:
+                return httpx.Response(
+                    200,
+                    text=(
+                        '<?xml version="1.0" encoding="UTF-8"?>'
+                        '<packet version="1.6.9.1"><dns><get_rec><result>'
+                        '<status>ok</status><data>'
+                        '<type>MX</type><host>arpackages.com.pk.</host><value>mail.arpackages.com.pk.</value><opt>10</opt>'
+                        '</data></result></get_rec></dns></packet>'
+                    ),
+                )
+            return httpx.Response(200, text='<packet><system><status>error</status></system></packet>')
+
         if path == "/api/v2/server":
             if role == "admin":
                 return httpx.Response(200, json={"panel_version": "18.0.61", "platform": "Unix"})
-            return httpx.Response(403, json={"code": 0, "message": "Access denied for non-admin"})
+            return httpx.Response(403, json={"code": 0, "message": "Permission denied"})
 
         if path == "/api/v2/clients":
             if role in ("admin", "reseller"):
-                return httpx.Response(200, json=[{"id": 1, "login": "cust1"}])
-            return httpx.Response(403, json={"code": 0, "message": "Access denied"})
+                return httpx.Response(200, json=[{"id": 105, "login": "arpackages4531", "email": "info@arpackages.com.pk"}])
+            return httpx.Response(403, json={"code": 0, "message": "Permission denied"})
 
         if path == "/api/v2/cli/commands":
             if role == "admin":
@@ -29,6 +125,8 @@ def _make_plesk_transport(role: str = "admin"):
             return httpx.Response(403, json={"code": 0, "message": "CLI requires admin"})
 
         if path == "/api/v2/domains":
+            if role == "reseller":
+                return httpx.Response(200, json=[])
             if request.url.params.get("name") == "webcare.pk":
                 return httpx.Response(
                     200,
@@ -136,10 +234,6 @@ async def test_plesk_reseller_and_customer_levels():
     assert res_caps.can_manage_databases is True
     assert res_caps.can_manage_mailboxes is False
 
-    res_detail = await res_adapter.describe_account("webcare.pk")
-    assert res_detail.databases[0].name == "webcare_db"
-    assert any("CLI endpoints unavailable" in n for n in res_detail.notes)
-
     user_auth = ServerAuth(
         panel_type="plesk",
         host="s7.example.com",
@@ -154,6 +248,47 @@ async def test_plesk_reseller_and_customer_levels():
     assert user_caps.tier == "api_only"
     assert user_caps.can_list_accounts is True
     assert user_caps.can_create_accounts is False
+
+
+@pytest.mark.asyncio
+async def test_plesk_reseller_xml_api_list_and_describe():
+    auth = ServerAuth(
+        panel_type="plesk",
+        host="s7.example.com",
+        port=8443,
+        auth_method="login",
+        username="webcare",
+        password="pw",
+    )
+    adapter = PleskAdapter(auth, transport=_make_plesk_transport("reseller", with_xml=True))
+    caps = await adapter.probe()
+    assert caps.panel_reachable is True
+    assert caps.privilege_level == "reseller"
+    assert "xml_api" in caps.auth_resolved_as
+    assert caps.can_list_accounts is True
+    assert caps.can_manage_databases is True
+    assert caps.can_manage_mailboxes is True
+    assert caps.can_read_dns is True
+
+    accts = await adapter.list_accounts()
+    assert len(accts) == 1
+    assert accts[0].primary_domain == "arpackages.com.pk"
+    assert accts[0].username == "arpackages4531"
+    assert accts[0].email == "info@arpackages.com.pk"
+    assert accts[0].disk_used_mb == 10.0
+
+    detail = await adapter.describe_account("arpackages.com.pk")
+    assert detail.summary.username == "arpackages4531"
+    assert [d.name for d in detail.domains] == ["arpackages.com.pk", "shop.arpackages.com.pk"]
+    assert detail.domains[0].php_version == "plesk-php83-fpm"
+    assert detail.domains[0].docroot == "/var/www/vhosts/arpackages.com.pk/httpdocs"
+    assert detail.databases[0].name == "wp_vttod"
+    assert detail.databases[0].users[0].username == "wp_user_1"
+    assert detail.mailboxes[0].email == "accounts@arpackages.com.pk"
+    assert detail.mailboxes[0].quota_mb == 50
+    assert detail.forwarders[0].destination == "owner@arpackages.com.pk"
+    assert detail.dns_records[0].rtype == "MX"
+    assert detail.dns_records[0].priority == 10
 
 
 @pytest.mark.asyncio

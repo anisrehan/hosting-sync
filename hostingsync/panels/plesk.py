@@ -1,6 +1,8 @@
-"""Plesk REST API v2 panel adapter (Basic Auth / API key + CLI wrapper + optional SSH)."""
+"""Plesk REST API v2 + XML API panel adapter (Basic Auth / API key + CLI wrapper + optional SSH)."""
 import re
 from typing import Any, Optional
+import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape as xml_escape
 import httpx
 
 from hostingsync.core.crypto import redact_secrets
@@ -12,6 +14,7 @@ from hostingsync.core.models import (
     DatabaseUser,
     DnsRecord,
     DomainInfo,
+    ForwarderInfo,
     MailboxInfo,
     ServerAuth,
 )
@@ -50,8 +53,33 @@ def _extract_error(resp: httpx.Response) -> str:
     return f"HTTP {resp.status_code}: {detail}" if detail else f"HTTP {resp.status_code}"
 
 
+def _parse_bytes_to_mb(raw: Optional[str]) -> Optional[float]:
+    if not raw:
+        return None
+    try:
+        return round(int(raw) / (1024.0 * 1024.0), 2)
+    except Exception:
+        return None
+
+
+def _extract_vrt_hst_props(node: ET.Element) -> tuple[str, str]:
+    """Extract (docroot, php_handler_id) from Plesk XML vrt_hst properties, ignoring secrets."""
+    docroot = ""
+    php_ver = ""
+    for prop in node.findall(".//vrt_hst/property"):
+        pname = (prop.findtext("name") or "").strip().lower()
+        if "pass" in pname:
+            continue
+        pval = (prop.findtext("value") or "").strip()
+        if pname == "www_root" and pval:
+            docroot = pval
+        elif pname == "php_handler_id" and pval:
+            php_ver = pval
+    return docroot, php_ver
+
+
 class PleskAdapter:
-    """Adapter for Plesk servers using REST API v2 and optional SSH."""
+    """Adapter for Plesk servers using REST API v2, XML API, and optional SSH."""
 
     def __init__(self, auth: ServerAuth, transport: Optional[httpx.AsyncBaseTransport] = None):
         self.auth = auth
@@ -67,6 +95,9 @@ class PleskAdapter:
 
     def _base_url(self) -> str:
         return f"https://{self.auth.host}:{self.auth.port}/api/v2"
+
+    def _xml_url(self) -> str:
+        return f"https://{self.auth.host}:{self.auth.port}/enterprise/control/agent.php"
 
     def _client(self) -> httpx.AsyncClient:
         headers = {"Accept": "application/json"}
@@ -88,6 +119,33 @@ class PleskAdapter:
             timeout=20.0,
             transport=self._transport,
         )
+
+    def _xml_headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "text/xml", "Accept": "text/xml"}
+        if self.auth.auth_method == "token":
+            headers["KEY"] = self.auth.api_token
+        else:
+            headers["HTTP_AUTH_LOGIN"] = self.auth.username
+            headers["HTTP_AUTH_PASSWD"] = self.auth.password
+        return headers
+
+    async def _xml_call(self, client: httpx.AsyncClient, packet_inner: str) -> Optional[ET.Element]:
+        """Execute a Plesk XML API call; return parsed root Element or None on error."""
+        payload = f'<?xml version="1.0" encoding="UTF-8"?><packet>{packet_inner}</packet>'
+        try:
+            resp = await client.post(
+                self._xml_url(),
+                headers=self._xml_headers(),
+                content=payload.encode("utf-8"),
+            )
+            if resp.status_code >= 400:
+                return None
+            root = ET.fromstring(resp.text)
+            if root.findtext("./system/status") == "error":
+                return None
+            return root
+        except Exception:
+            return None
 
     def _raise_for_api_error(self, resp: httpx.Response) -> None:
         if resp.status_code >= 400:
@@ -121,9 +179,31 @@ class PleskAdapter:
                     cmds.append(str(name))
         return cmds, resp.status_code
 
+    async def _fetch_xml_customers(self, client: httpx.AsyncClient) -> dict[str, tuple[str, str]]:
+        """Map customer id -> (login, email) via XML API."""
+        customers: dict[str, tuple[str, str]] = {}
+        root = await self._xml_call(
+            client,
+            "<customer><get><filter/><dataset><gen_info/></dataset></get></customer>",
+        )
+        if root is None:
+            return customers
+        for res in root.findall("./customer/get/result"):
+            if res.findtext("status") != "ok":
+                continue
+            cid = res.findtext("id") or ""
+            gi = res.find("data/gen_info")
+            if cid and gi is not None:
+                customers[cid] = (
+                    (gi.findtext("login") or "").strip(),
+                    (gi.findtext("email") or "").strip(),
+                )
+        return customers
+
     async def probe(self) -> Capabilities:
         caps = Capabilities()
         server_403_detail = ""
+        xml_ok = False
         try:
             async with self._client() as client:
                 srv_resp = await client.get("/server")
@@ -149,18 +229,29 @@ class PleskAdapter:
                 if dom_resp.status_code == 200:
                     caps.panel_reachable = True
                     caps.can_list_accounts = True
-                elif not caps.panel_reachable:
+
+                xml_ws = await self._xml_call(
+                    client,
+                    "<webspace><get><filter/><dataset><gen_info/></dataset></get></webspace>",
+                )
+                xml_ok = xml_ws is not None and xml_ws.find("./webspace/get") is not None
+                if xml_ok:
+                    caps.panel_reachable = True
+                    caps.can_list_accounts = True
+
+                if not caps.panel_reachable:
                     raise RuntimeError(
                         f"Plesk API access denied ({_extract_error(dom_resp)}). "
                         "Check that Remote API is enabled, reseller/customer API permissions "
                         "are granted, and IP restrictions allow this host."
                     )
 
-                caps.auth_resolved_as = (
+                auth_label = (
                     "plesk_api_key"
                     if self.auth.auth_method == "token"
                     else f"plesk_basic ({self.auth.username})"
                 )
+                caps.auth_resolved_as = f"{auth_label} + xml_api" if xml_ok else auth_label
 
                 if caps.privilege_level != "admin":
                     cli_resp = await client.get("/clients")
@@ -173,22 +264,22 @@ class PleskAdapter:
 
                 cli_cmds, cli_status = await self._fetch_cli_commands(client)
                 caps.can_plesk_cli = cli_cmds
-                if cli_status == 403:
+                if cli_status == 403 and not xml_ok:
                     caps.warnings.append(
                         "/api/v2/cli/* requires administrator access; mailbox/DNS CLI discovery "
                         "is unavailable without Admin API or SSH."
                     )
 
                 db_resp = await client.get("/databases")
-                caps.can_manage_databases = db_resp.status_code == 200
-
+                caps.can_manage_databases = (db_resp.status_code == 200) or xml_ok
                 caps.can_create_accounts = (
                     ("subscription" in cli_cmds)
+                    or xml_ok
                     or (caps.privilege_level in ("admin", "reseller") and caps.can_list_accounts)
                 )
-                caps.can_manage_mailboxes = "mail" in cli_cmds
-                caps.can_manage_ftp = ("ftpsubaccount" in cli_cmds) or ("subscription" in cli_cmds)
-                caps.can_read_dns = "dns" in cli_cmds
+                caps.can_manage_mailboxes = ("mail" in cli_cmds) or xml_ok
+                caps.can_manage_ftp = ("ftpsubaccount" in cli_cmds) or ("subscription" in cli_cmds) or xml_ok
+                caps.can_read_dns = ("dns" in cli_cmds) or xml_ok
         except Exception as exc:
             caps.error = redact_secrets(str(exc), self._secrets())
             caps.tier = "unavailable"
@@ -212,7 +303,7 @@ class PleskAdapter:
                     "suitable as a scoped source account."
                 )
             caps.warnings.append(
-                "API-only mode: Plesk REST API does not expose plaintext mailbox passwords "
+                "API-only mode: Plesk REST/XML API does not expose plaintext mailbox passwords "
                 "or raw file checksums; file transfer uses FTPS relay and mail sync uses IMAP credentials."
             )
         else:
@@ -221,41 +312,290 @@ class PleskAdapter:
 
     async def list_accounts(self) -> list[AccountSummary]:
         async with self._client() as client:
+            # Prefer XML API first so resellers get all customer subscriptions cleanly
+            ws_root = await self._xml_call(
+                client,
+                "<webspace><get><filter/><dataset><gen_info/></dataset></get></webspace>",
+            )
+            if ws_root is not None and ws_root.find("./webspace/get") is not None:
+                customers = await self._fetch_xml_customers(client)
+                accounts: list[AccountSummary] = []
+                for res in ws_root.findall("./webspace/get/result"):
+                    if res.findtext("status") != "ok":
+                        continue
+                    gi = res.find("data/gen_info")
+                    if gi is None:
+                        continue
+                    name = (gi.findtext("name") or gi.findtext("ascii-name") or "").strip()
+                    if not name:
+                        continue
+                    owner_id = (gi.findtext("owner-id") or "").strip()
+                    owner_login, owner_email = customers.get(owner_id, ("", ""))
+                    status_val = (gi.findtext("status") or "0").strip()
+                    accounts.append(
+                        AccountSummary(
+                            username=owner_login or name,
+                            primary_domain=name,
+                            email=owner_email,
+                            plan="",
+                            ip=(gi.findtext("dns_ip_address") or "").strip(),
+                            disk_used_mb=_parse_bytes_to_mb(gi.findtext("real_size")),
+                            suspended=status_val not in ("0", "active", ""),
+                        )
+                    )
+                if accounts:
+                    return sorted(accounts, key=lambda a: a.primary_domain.lower())
+
+            # Fallback to REST API v2 (/domains + /clients/{id}/domains for resellers)
             resp = await client.get("/domains")
             self._raise_for_api_error(resp)
-            raw = resp.json()
-            if not isinstance(raw, list):
-                return []
+            raw_domains = resp.json() if isinstance(resp.json(), list) else []
 
-            accounts: list[AccountSummary] = []
-            for dom in raw:
-                if not isinstance(dom, dict):
+            seen: set[str] = set()
+            accounts = []
+
+            def _add_rest_domains(items: list[Any], owner_login: str = "", owner_email: str = "") -> None:
+                for dom in items:
+                    if not isinstance(dom, dict):
+                        continue
+                    if dom.get("parent_domain_id") or dom.get("base_domain_id"):
+                        continue
+                    name = str(dom.get("name") or dom.get("ascii_name") or "").strip()
+                    if not name or name in seen:
+                        continue
+                    seen.add(name)
+                    ips = dom.get("ip_addresses") or []
+                    ip_str = str(ips[0]) if isinstance(ips, list) and ips else ""
+                    accounts.append(
+                        AccountSummary(
+                            username=owner_login or name,
+                            primary_domain=name,
+                            email=owner_email,
+                            plan=str(dom.get("plan") or ""),
+                            ip=ip_str,
+                            disk_used_mb=None,
+                            suspended=str(dom.get("status") or "0") not in ("0", "active", ""),
+                        )
+                    )
+
+            _add_rest_domains(raw_domains)
+
+            if not accounts:
+                cli_resp = await client.get("/clients")
+                if cli_resp.status_code == 200 and isinstance(cli_resp.json(), list):
+                    for cl in cli_resp.json():
+                        if not isinstance(cl, dict) or not cl.get("id"):
+                            continue
+                        cid = cl["id"]
+                        cd_resp = await client.get(f"/clients/{cid}/domains")
+                        if cd_resp.status_code == 200 and isinstance(cd_resp.json(), list):
+                            _add_rest_domains(
+                                cd_resp.json(),
+                                owner_login=str(cl.get("login") or ""),
+                                owner_email=str(cl.get("email") or ""),
+                            )
+
+            return sorted(accounts, key=lambda a: a.primary_domain.lower())
+
+    async def _describe_via_xml(
+        self, client: httpx.AsyncClient, identifier: str
+    ) -> Optional[AccountDetail]:
+        esc_id = xml_escape(identifier)
+        ws_root = await self._xml_call(
+            client,
+            f"<webspace><get><filter><name>{esc_id}</name></filter>"
+            "<dataset><gen_info/><hosting/></dataset></get></webspace>",
+        )
+        ws_res = None
+        if ws_root is not None:
+            for r in ws_root.findall("./webspace/get/result"):
+                if r.findtext("status") == "ok":
+                    ws_res = r
+                    break
+
+        if ws_res is None:
+            cust_root = await self._xml_call(
+                client,
+                f"<customer><get><filter><login>{esc_id}</login></filter>"
+                "<dataset><gen_info/></dataset></get></customer>",
+            )
+            if cust_root is not None:
+                c_res = cust_root.find("./customer/get/result")
+                if c_res is not None and c_res.findtext("status") == "ok":
+                    cid = c_res.findtext("id") or ""
+                    if cid:
+                        ws2 = await self._xml_call(
+                            client,
+                            f"<webspace><get><filter><owner-id>{xml_escape(cid)}</owner-id></filter>"
+                            "<dataset><gen_info/><hosting/></dataset></get></webspace>",
+                        )
+                        if ws2 is not None:
+                            for r in ws2.findall("./webspace/get/result"):
+                                if r.findtext("status") == "ok":
+                                    ws_res = r
+                                    break
+
+        if ws_res is None:
+            return None
+
+        ws_id = (ws_res.findtext("id") or "").strip()
+        gi = ws_res.find("data/gen_info")
+        if gi is None or not ws_id:
+            return None
+
+        name = (gi.findtext("name") or gi.findtext("ascii-name") or identifier).strip()
+        owner_id = (gi.findtext("owner-id") or "").strip()
+        customers = await self._fetch_xml_customers(client)
+        owner_login, owner_email = customers.get(owner_id, ("", ""))
+        status_val = (gi.findtext("status") or "0").strip()
+
+        summary = AccountSummary(
+            username=owner_login or name,
+            primary_domain=name,
+            email=owner_email,
+            ip=(gi.findtext("dns_ip_address") or "").strip(),
+            disk_used_mb=_parse_bytes_to_mb(gi.findtext("real_size")),
+            suspended=status_val not in ("0", "active", ""),
+        )
+
+        docroot, php_ver = _extract_vrt_hst_props(ws_res)
+        domains: list[DomainInfo] = [
+            DomainInfo(name=name, role="primary", docroot=docroot, php_version=php_ver)
+        ]
+
+        notes: list[str] = []
+        site_root = await self._xml_call(
+            client,
+            f"<site><get><filter><webspace-id>{xml_escape(ws_id)}</webspace-id></filter>"
+            "<dataset><gen_info/><hosting/></dataset></get></site>",
+        )
+        if site_root is not None:
+            for sres in site_root.findall("./site/get/result"):
+                if sres.findtext("status") != "ok":
                     continue
-                if dom.get("parent_domain_id"):
+                sgi = sres.find("data/gen_info")
+                if sgi is None:
                     continue
-                name = str(dom.get("name") or dom.get("ascii_name") or "")
-                if not name:
+                dname = (sgi.findtext("name") or "").strip()
+                if not dname or dname == name:
                     continue
-                ips = dom.get("ip_addresses") or []
-                ip_str = str(ips[0]) if isinstance(ips, list) and ips else ""
-                accounts.append(
-                    AccountSummary(
-                        username=name,
-                        primary_domain=name,
-                        email="",
-                        plan=str(dom.get("plan") or ""),
-                        ip=ip_str,
-                        disk_used_mb=None,
-                        suspended=str(dom.get("status") or "0") not in ("0", "active", ""),
+                s_docroot, s_php = _extract_vrt_hst_props(sres)
+                role = "subdomain" if dname.endswith(f".{name}") else "addon"
+                domains.append(
+                    DomainInfo(
+                        name=dname,
+                        role=role,  # type: ignore[arg-type]
+                        docroot=s_docroot,
+                        php_version=s_php,
                     )
                 )
-            return accounts
+
+        databases: list[DatabaseInfo] = []
+        db_root = await self._xml_call(
+            client,
+            f"<database><get-db><filter><webspace-id>{xml_escape(ws_id)}</webspace-id></filter></get-db></database>",
+        )
+        if db_root is not None:
+            for db_res in db_root.findall("./database/get-db/result"):
+                if db_res.findtext("status") != "ok":
+                    continue
+                db_id = (db_res.findtext("id") or "").strip()
+                db_name = (db_res.findtext("name") or "").strip()
+                if not db_name:
+                    continue
+                db_users: list[DatabaseUser] = []
+                if db_id:
+                    u_root = await self._xml_call(
+                        client,
+                        f"<database><get-db-users><filter><db-id>{xml_escape(db_id)}</db-id></filter></get-db-users></database>",
+                    )
+                    if u_root is not None:
+                        for u_res in u_root.findall("./database/get-db-users/result"):
+                            if u_res.findtext("status") == "ok":
+                                ulogin = (u_res.findtext("login") or "").strip()
+                                if ulogin:
+                                    db_users.append(DatabaseUser(username=ulogin, privileges=["ALL"]))
+                databases.append(DatabaseInfo(name=db_name, users=db_users))
+
+        mailboxes: list[MailboxInfo] = []
+        forwarders: list[ForwarderInfo] = []
+        mail_root = await self._xml_call(
+            client,
+            f"<mail><get_info><filter><site-id>{xml_escape(ws_id)}</site-id></filter>"
+            "<mailbox/><forwarding/></get_info></mail>",
+        )
+        if mail_root is not None:
+            for m_res in mail_root.findall("./mail/get_info/result"):
+                if m_res.findtext("status") != "ok":
+                    continue
+                mn = m_res.find("mailname")
+                if mn is None:
+                    continue
+                local = (mn.findtext("name") or "").strip()
+                if not local:
+                    continue
+                addr = f"{local}@{name}"
+                if (mn.findtext("mailbox/enabled") or "").lower() == "true":
+                    q_raw = (mn.findtext("mailbox/quota") or "").strip()
+                    quota_mb = None
+                    if q_raw:
+                        try:
+                            q_int = int(q_raw)
+                            if q_int > 0:
+                                quota_mb = max(1, round(q_int / (1024 * 1024)))
+                        except Exception:
+                            quota_mb = None
+                    mailboxes.append(MailboxInfo(email=addr, quota_mb=quota_mb, has_password_hash=False))
+                if (mn.findtext("forwarding/enabled") or "").lower() == "true":
+                    for dst_el in mn.findall("forwarding/address"):
+                        dst_addr = (dst_el.text or "").strip()
+                        if dst_addr:
+                            forwarders.append(ForwarderInfo(source=addr, destination=dst_addr))
+
+        dns_records: list[DnsRecord] = []
+        dns_root = await self._xml_call(
+            client,
+            f"<dns><get_rec><filter><site-id>{xml_escape(ws_id)}</site-id></filter></get_rec></dns>",
+        )
+        if dns_root is not None:
+            for d_res in dns_root.findall("./dns/get_rec/result"):
+                if d_res.findtext("status") != "ok":
+                    continue
+                data_el = d_res.find("data")
+                if data_el is None:
+                    continue
+                rtype = (data_el.findtext("type") or "").strip().upper()
+                if not rtype:
+                    continue
+                rhost = (data_el.findtext("host") or "").strip()
+                rval = (data_el.findtext("value") or "").strip()
+                ropt = (data_el.findtext("opt") or "").strip()
+                prio = int(ropt) if (rtype == "MX" and ropt.isdigit()) else None
+                dns_records.append(DnsRecord(name=rhost, rtype=rtype, value=rval, priority=prio))
+
+        return AccountDetail(
+            summary=summary,
+            domains=domains,
+            databases=databases,
+            mailboxes=mailboxes,
+            forwarders=forwarders,
+            dns_records=dns_records,
+            notes=notes,
+        )
 
     async def describe_account(self, identifier: str) -> AccountDetail:
         async with self._client() as client:
             dom_resp = await client.get("/domains", params={"name": identifier})
             self._raise_for_api_error(dom_resp)
             dom_list = dom_resp.json()
+            cli_cmds, cli_status = await self._fetch_cli_commands(client)
+
+            # Use XML API whenever REST /domains returns empty (reseller) or CLI is forbidden
+            if not isinstance(dom_list, list) or not dom_list or cli_status == 403:
+                xml_detail = await self._describe_via_xml(client, identifier)
+                if xml_detail is not None:
+                    return xml_detail
+
             if not isinstance(dom_list, list) or not dom_list:
                 raise RuntimeError(f"Plesk domain '{identifier}' not found.")
 
@@ -266,7 +606,6 @@ class PleskAdapter:
             ip_str = str(ips[0]) if isinstance(ips, list) and ips else ""
 
             notes: list[str] = []
-            cli_cmds, cli_status = await self._fetch_cli_commands(client)
             if cli_status == 403:
                 notes.append("CLI endpoints unavailable (403 Forbidden — requires admin access).")
 
