@@ -248,11 +248,48 @@ async def test_real_php_zip_create_and_batched_stream_extract(tmp_path):
             for k in created["manifest"]
         )
 
-        # Download bundle from src and upload in chunks to dst
+        # Sliced download from src with SHA-256 verification and chunked upload to dst
         local_zip = tmp_path / "downloaded.zip"
-        await src_helper.download_zip(local_zip)
+        dl_bytes = await src_helper.download_zip(
+            local_zip,
+            expected_size=created["zip_size"],
+            expected_sha256=created["zip_sha256"],
+            chunk_size=128,
+        )
+        assert dl_bytes == created["zip_size"]
         remote_zip = "_hs_deadbeef1234.zip"
         await dst_helper.upload_zip_chunked(remote_zip, local_zip, chunk_size=128)
+
+        # Also exercise sliced server-to-server pull directly from src_port -> dst_port
+        remote_pulled = "_hs_cafe1234.zip"
+        off = 0
+        pull_slices = 0
+        while off < created["zip_size"]:
+            slen = min(128, created["zip_size"] - off)
+            res = await dst_helper.pull_zip(
+                f"http://127.0.0.1:{src_port}/{src_helper.filename}?action=zip_download&offset={off}&length={slen}",
+                src_helper.token,
+                remote_pulled,
+                offset=off,
+                expected_len=slen,
+            )
+            assert res["written"] == slen
+            off += slen
+            pull_slices += 1
+        assert pull_slices >= 2
+        assert (dst_dir / remote_pulled).stat().st_size == created["zip_size"]
+
+        # Verify SHA-256 mismatch error reports actual_size and expected_size
+        with pytest.raises(RuntimeError) as bad_exc:
+            await dst_helper.extract_zip(
+                remote_pulled,
+                start=0,
+                limit=2,
+                expected_sha256="0" * 64,
+                expected_size=created["zip_size"],
+            )
+        assert f"actual_size={created['zip_size']}, expected_size={created['zip_size']}" in str(bad_exc.value)
+        assert not (dst_dir / remote_pulled).exists()
 
         # Batched extraction (limit=2 forces multiple batches)
         dst_manifest = {}
@@ -265,6 +302,7 @@ async def test_real_php_zip_create_and_batched_stream_extract(tmp_path):
                 start=start,
                 limit=2,
                 expected_sha256=created["zip_sha256"] if start == 0 else "",
+                expected_size=created["zip_size"] if start == 0 else 0,
             )
             assert batch["errors"] == []
             dst_manifest.update(batch["manifest"])

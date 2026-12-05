@@ -1,6 +1,7 @@
 """One-shot token-protected PHP helper for API-only zip/DB dump/import and target verification."""
 import base64
 import gzip
+import hashlib
 from pathlib import Path
 import secrets
 import threading
@@ -183,10 +184,46 @@ if ($action === 'zip_download') {
         echo json_encode(['ok' => false, 'error' => 'Zip archive not found']);
         exit;
     }
+    $total = (int)@filesize($zip_path);
+    $offset = (isset($_GET['offset']) && ctype_digit((string)$_GET['offset'])) ? (int)$_GET['offset'] : 0;
+    $length = (isset($_GET['length']) && ctype_digit((string)$_GET['length'])) ? (int)$_GET['length'] : 0;
+    if ($offset > $total) {
+        http_response_code(400);
+        header('Content-Type: application/json');
+        echo json_encode(['ok' => false, 'error' => 'Invalid download offset']);
+        exit;
+    }
+    $remaining = ($length > 0) ? min($length, $total - $offset) : ($total - $offset);
+    $fp = @fopen($zip_path, 'rb');
+    if (!$fp) {
+        http_response_code(500);
+        header('Content-Type: application/json');
+        echo json_encode(['ok' => false, 'error' => 'Cannot open zip archive']);
+        exit;
+    }
+    if ($offset > 0 && fseek($fp, $offset) !== 0) {
+        fclose($fp);
+        http_response_code(500);
+        header('Content-Type: application/json');
+        echo json_encode(['ok' => false, 'error' => 'Failed to seek zip archive']);
+        exit;
+    }
+    @ini_set('zlib.output_compression', 'Off');
     while (ob_get_level()) { ob_end_clean(); }
     header('Content-Type: application/octet-stream');
-    header('Content-Length: ' . filesize($zip_path));
-    readfile($zip_path);
+    header('Content-Encoding: identity');
+    header('X-Accel-Buffering: no');
+    header('Cache-Control: no-store, no-transform');
+    header('Content-Length: ' . $remaining);
+    while ($remaining > 0 && !feof($fp)) {
+        $to_read = ($remaining > 262144) ? 262144 : $remaining;
+        $buf = fread($fp, $to_read);
+        if ($buf === false || $buf === '') break;
+        echo $buf;
+        @flush();
+        $remaining -= strlen($buf);
+    }
+    fclose($fp);
     exit;
 }
 
@@ -203,6 +240,7 @@ if ($action === 'zip_extract') {
     $start = isset($payload['start']) ? max(0, (int)$payload['start']) : 0;
     $limit = isset($payload['limit']) ? max(0, (int)$payload['limit']) : 0;
     $expected_sha256 = isset($payload['expected_sha256']) ? trim((string)$payload['expected_sha256']) : '';
+    $expected_size = isset($payload['expected_size']) ? max(0, (int)$payload['expected_size']) : 0;
     if (!preg_match('/^_hs_[a-f0-9]+\.zip$/', $zip_name)) {
         http_response_code(400);
         echo json_encode(['ok' => false, 'error' => 'Invalid zip_name']);
@@ -217,9 +255,16 @@ if ($action === 'zip_extract') {
     if ($start === 0 && $expected_sha256 !== '') {
         $actual_sha256 = (string)(@hash_file('sha256', $zip_path) ?: '');
         if (!hash_equals(strtolower($expected_sha256), strtolower($actual_sha256))) {
+            $actual_size = (int)(@filesize($zip_path) ?: 0);
             @unlink($zip_path);
             http_response_code(422);
-            echo json_encode(['ok' => false, 'error' => 'Zip archive SHA-256 mismatch']);
+            echo json_encode([
+                'ok' => false,
+                'error' => 'Zip archive SHA-256 mismatch (expected '
+                    . substr($expected_sha256, 0, 12) . '..., got '
+                    . substr($actual_sha256, 0, 12) . '..., actual_size='
+                    . $actual_size . ', expected_size=' . $expected_size . ')',
+            ]);
             exit;
         }
     }
@@ -346,13 +391,16 @@ if ($action === 'zip_pull') {
     $tok = isset($payload['token']) ? (string)$payload['token'] : '';
     $host_hdr = isset($payload['host_header']) ? (string)$payload['host_header'] : '';
     $zip_name = isset($payload['zip_name']) ? (string)$payload['zip_name'] : '';
+    $offset = isset($payload['offset']) ? max(0, (int)$payload['offset']) : 0;
+    $expected_len = isset($payload['expected_len']) ? max(0, (int)$payload['expected_len']) : 0;
     if (!preg_match('/^_hs_[a-f0-9]+\.zip$/', $zip_name) || !preg_match('#^https?://#i', $url)) {
         http_response_code(400);
         echo json_encode(['ok' => false, 'error' => 'Invalid url or zip_name']);
         exit;
     }
     $dest = __DIR__ . DIRECTORY_SEPARATOR . $zip_name;
-    @unlink($dest);
+    $part = $dest . '.part';
+    @unlink($part);
     $hdrs = ['X-HS-Token: ' . $tok];
     if ($host_hdr !== '') {
         $hdrs[] = 'Host: ' . $host_hdr;
@@ -360,10 +408,10 @@ if ($action === 'zip_pull') {
     $err_msg = '';
     $http_code = 0;
     if (function_exists('curl_init')) {
-        $fp = @fopen($dest, 'wb');
+        $fp = @fopen($part, 'wb');
         if (!$fp) {
             http_response_code(500);
-            echo json_encode(['ok' => false, 'error' => 'Cannot open target zip for writing']);
+            echo json_encode(['ok' => false, 'error' => 'Cannot open target zip part for writing']);
             exit;
         }
         $ch = curl_init($url);
@@ -406,10 +454,10 @@ if ($action === 'zip_pull') {
                     $http_code = (int)$m[1];
                 }
             }
-            $out_fp = @fopen($dest, 'wb');
+            $out_fp = @fopen($part, 'wb');
             if (!$out_fp) {
                 fclose($in_fp);
-                $err_msg = 'Cannot open target zip for writing';
+                $err_msg = 'Cannot open target zip part for writing';
             } else {
                 stream_copy_to_stream($in_fp, $out_fp);
                 fclose($out_fp);
@@ -420,14 +468,44 @@ if ($action === 'zip_pull') {
             }
         }
     }
-    $sz = @is_file($dest) ? (int)@filesize($dest) : 0;
-    if ($err_msg !== '' || $sz <= 0) {
-        @unlink($dest);
+    $got = @is_file($part) ? (int)@filesize($part) : 0;
+    if ($err_msg === '' && $expected_len > 0 && $got !== $expected_len) {
+        $err_msg = 'Expected ' . $expected_len . ' bytes, got ' . $got;
+    }
+    if ($err_msg !== '' || $got <= 0) {
+        @unlink($part);
+        if ($offset === 0) {
+            @unlink($dest);
+        }
         http_response_code(502);
-        echo json_encode(['ok' => false, 'error' => $err_msg !== '' ? $err_msg : 'Downloaded zip is empty']);
+        echo json_encode(['ok' => false, 'error' => $err_msg !== '' ? $err_msg : 'Downloaded slice is empty']);
         exit;
     }
-    echo json_encode(['ok' => true, 'bytes' => $sz]);
+    $in_part = @fopen($part, 'rb');
+    $out_mode = ($offset === 0) ? 'wb' : 'c+b';
+    $out_dest = @fopen($dest, $out_mode);
+    if (!$in_part || !$out_dest) {
+        if ($in_part) fclose($in_part);
+        if ($out_dest) fclose($out_dest);
+        @unlink($part);
+        http_response_code(500);
+        echo json_encode(['ok' => false, 'error' => 'Cannot assemble pulled zip slice']);
+        exit;
+    }
+    if ($offset > 0 && fseek($out_dest, $offset) !== 0) {
+        fclose($in_part);
+        fclose($out_dest);
+        @unlink($part);
+        http_response_code(500);
+        echo json_encode(['ok' => false, 'error' => 'Failed to seek target zip file']);
+        exit;
+    }
+    stream_copy_to_stream($in_part, $out_dest);
+    fclose($in_part);
+    fclose($out_dest);
+    @unlink($part);
+    $sz = @is_file($dest) ? (int)@filesize($dest) : 0;
+    echo json_encode(['ok' => true, 'written' => $got, 'bytes' => $sz]);
     exit;
 }
 
@@ -759,15 +837,88 @@ class PhpHelperClient:
         dest_path: Path,
         progress_cb: Optional[Callable[[int, int], None]] = None,
         stop_event: Optional[threading.Event] = None,
+        *,
+        expected_size: int = 0,
+        expected_sha256: str = "",
+        chunk_size: int = 8 * 1024 * 1024,
     ) -> int:
+        hasher = hashlib.sha256()
+        if expected_size > 0:
+            async with httpx.AsyncClient(
+                verify=False, timeout=self._helper_timeout(), transport=self._transport
+            ) as client:
+                with Path(dest_path).open("wb") as fh:
+                    offset = 0
+                    while offset < expected_size:
+                        req_len = min(chunk_size, expected_size - offset)
+                        slice_ok = False
+                        last_exc: Optional[Exception] = None
+                        for _attempt in range(3):
+                            if stop_event and stop_event.is_set():
+                                raise InterruptedError("Zip download stopped by user.")
+                            for url, extra_hdrs in self._candidates():
+                                headers = {"X-HS-Token": self.token, **extra_hdrs}
+                                req_kwargs: dict = {
+                                    "params": {
+                                        "action": "zip_download",
+                                        "offset": str(offset),
+                                        "length": str(req_len),
+                                    },
+                                    "headers": headers,
+                                }
+                                if url.startswith("https://") and "Host" in extra_hdrs:
+                                    req_kwargs["extensions"] = {"sni_hostname": self.domain}
+                                try:
+                                    async with client.stream("GET", url, **req_kwargs) as resp:
+                                        if resp.status_code != 200:
+                                            body = await resp.aread()
+                                            last_exc = RuntimeError(
+                                                f"Helper zip_download returned HTTP {resp.status_code}: {body[:200].decode('utf-8', errors='replace')}"
+                                            )
+                                            continue
+                                        self._base_url = url
+                                        self._base_headers = extra_hdrs
+                                        buf = bytearray()
+                                        async for chunk in resp.aiter_bytes(65536):
+                                            if stop_event and stop_event.is_set():
+                                                raise InterruptedError("Zip download stopped by user.")
+                                            buf.extend(chunk)
+                                        if len(buf) != req_len:
+                                            last_exc = RuntimeError(
+                                                f"Zip slice at {offset} truncated: expected {req_len} bytes, got {len(buf)}"
+                                            )
+                                            continue
+                                        fh.write(buf)
+                                        hasher.update(buf)
+                                        offset += len(buf)
+                                        if progress_cb:
+                                            progress_cb(offset, expected_size)
+                                        slice_ok = True
+                                        break
+                                except InterruptedError:
+                                    raise
+                                except Exception as exc:
+                                    last_exc = exc
+                            if slice_ok:
+                                break
+                        if not slice_ok:
+                            raise RuntimeError(
+                                f"Could not download zip from PHP helper on {self.domain}: {self._format_last_exc(last_exc)}"
+                            )
+            if expected_sha256 and hasher.hexdigest().lower() != expected_sha256.strip().lower():
+                raise RuntimeError(
+                    f"Downloaded zip SHA-256 mismatch (expected {expected_sha256[:12]}..., got {hasher.hexdigest()[:12]}..., size={offset})"
+                )
+            return offset
+
         candidates = self._candidates()
-        last_exc: Optional[Exception] = None
+        last_exc = None
         async with httpx.AsyncClient(
             verify=False, timeout=self._helper_timeout(), transport=self._transport
         ) as client:
             for url, extra_hdrs in candidates:
                 headers = {"X-HS-Token": self.token, **extra_hdrs}
-                req_kwargs: dict = {"params": {"action": "zip_download"}, "headers": headers}
+                req_kwargs = {"params": {"action": "zip_download"}, "headers": headers}
                 if url.startswith("https://") and "Host" in extra_hdrs:
                     req_kwargs["extensions"] = {"sni_hostname": self.domain}
                 try:
@@ -783,14 +934,20 @@ class PhpHelperClient:
                         total_hdr = resp.headers.get("content-length")
                         total_bytes = int(total_hdr) if (total_hdr and total_hdr.isdigit()) else 0
                         downloaded = 0
+                        hasher = hashlib.sha256()
                         with Path(dest_path).open("wb") as fh:
                             async for chunk in resp.aiter_bytes(65536):
                                 if stop_event and stop_event.is_set():
                                     raise InterruptedError("Zip download stopped by user.")
                                 fh.write(chunk)
+                                hasher.update(chunk)
                                 downloaded += len(chunk)
                                 if progress_cb:
                                     progress_cb(downloaded, total_bytes)
+                        if expected_sha256 and hasher.hexdigest().lower() != expected_sha256.strip().lower():
+                            raise RuntimeError(
+                                f"Downloaded zip SHA-256 mismatch (expected {expected_sha256[:12]}..., got {hasher.hexdigest()[:12]}..., size={downloaded})"
+                            )
                         return downloaded
                 except InterruptedError:
                     raise
@@ -805,6 +962,7 @@ class PhpHelperClient:
         start: int = 0,
         limit: int = 0,
         expected_sha256: str = "",
+        expected_size: int = 0,
     ) -> dict:
         resp = await self._request(
             "POST",
@@ -814,6 +972,7 @@ class PhpHelperClient:
                 "start": start,
                 "limit": limit,
                 "expected_sha256": expected_sha256,
+                "expected_size": expected_size,
             },
         )
         payload = resp.json()
@@ -840,7 +999,14 @@ class PhpHelperClient:
         return targets
 
     async def pull_zip(
-        self, src_url: str, src_token: str, zip_name: str, host_header: str = ""
+        self,
+        src_url: str,
+        src_token: str,
+        zip_name: str,
+        host_header: str = "",
+        *,
+        offset: int = 0,
+        expected_len: int = 0,
     ) -> dict:
         resp = await self._request(
             "POST",
@@ -850,6 +1016,8 @@ class PhpHelperClient:
                 "token": src_token,
                 "host_header": host_header,
                 "zip_name": zip_name,
+                "offset": offset,
+                "expected_len": expected_len,
             },
         )
         payload = resp.json()
@@ -880,35 +1048,40 @@ class PhpHelperClient:
                     offset = sent
                     last_exc: Optional[Exception] = None
                     uploaded_chunk = False
-                    for url, extra_hdrs in self._candidates():
-                        headers = {
-                            "X-HS-Token": self.token,
-                            "Content-Type": "application/octet-stream",
-                            **extra_hdrs,
-                        }
-                        req_kwargs: dict = {
-                            "params": {
-                                "action": "zip_upload_chunk",
-                                "zip_name": zip_name,
-                                "offset": str(offset),
-                            },
-                            "headers": headers,
-                            "content": chunk,
-                        }
-                        if url.startswith("https://") and "Host" in extra_hdrs:
-                            req_kwargs["extensions"] = {"sni_hostname": self.domain}
-                        try:
-                            resp = await client.post(url, **req_kwargs)
-                            if resp.status_code == 200 and resp.json().get("ok"):
-                                self._base_url = url
-                                self._base_headers = extra_hdrs
-                                uploaded_chunk = True
-                                break
-                            last_exc = RuntimeError(
-                                f"Helper zip_upload_chunk returned HTTP {resp.status_code}: {resp.text[:200]}"
-                            )
-                        except Exception as exc:
-                            last_exc = exc
+                    for _attempt in range(3):
+                        if stop_event and stop_event.is_set():
+                            raise InterruptedError("Chunked zip upload stopped by user.")
+                        for url, extra_hdrs in self._candidates():
+                            headers = {
+                                "X-HS-Token": self.token,
+                                "Content-Type": "application/octet-stream",
+                                **extra_hdrs,
+                            }
+                            req_kwargs: dict = {
+                                "params": {
+                                    "action": "zip_upload_chunk",
+                                    "zip_name": zip_name,
+                                    "offset": str(offset),
+                                },
+                                "headers": headers,
+                                "content": chunk,
+                            }
+                            if url.startswith("https://") and "Host" in extra_hdrs:
+                                req_kwargs["extensions"] = {"sni_hostname": self.domain}
+                            try:
+                                resp = await client.post(url, **req_kwargs)
+                                if resp.status_code == 200 and resp.json().get("ok"):
+                                    self._base_url = url
+                                    self._base_headers = extra_hdrs
+                                    uploaded_chunk = True
+                                    break
+                                last_exc = RuntimeError(
+                                    f"Helper zip_upload_chunk returned HTTP {resp.status_code}: {resp.text[:200]}"
+                                )
+                            except Exception as exc:
+                                last_exc = exc
+                        if uploaded_chunk:
+                            break
                     if not uploaded_chunk:
                         raise RuntimeError(
                             f"Could not upload zip chunk to PHP helper on {self.domain}: {self._format_last_exc(last_exc)}"

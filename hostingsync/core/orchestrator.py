@@ -814,39 +814,111 @@ class MigrationOrchestrator:
             remote_zip_name = f"_hs_{secrets.token_hex(8)}.zip"
             pulled = False
 
+            zip_size = int(zip_info.get("zip_size") or 0)
+            zip_sha256 = str(zip_info.get("zip_sha256") or "")
+
             if hasattr(dst_helper, "pull_zip") and hasattr(src_helper, "get_download_targets"):
                 self._set_step(
                     job_id,
                     "transfer_files",
                     progress_pct=45,
-                    message=f"Transferring zip directly server-to-server ({zip_info['zip_size']} bytes, {zip_info['files']} files)...",
+                    message=f"Transferring zip directly server-to-server ({zip_size} bytes, {zip_info['files']} files)...",
                 )
-                for pull_url, pull_tok, pull_host in src_helper.get_download_targets():
-                    try:
-                        await dst_helper.pull_zip(pull_url, pull_tok, remote_zip_name, host_header=pull_host)
-                        pulled = True
-                        self._log(
-                            job_id,
-                            "Direct server-to-server zip transfer completed",
-                            "transfer_files",
-                            secrets_list=all_secrets,
-                        )
-                        break
-                    except InterruptedError:
-                        raise
-                    except Exception:
-                        pass
+                pull_supports_slices = "offset" in inspect.signature(dst_helper.pull_zip).parameters
+                if pull_supports_slices and zip_size > 0:
+                    pull_chunk = 16 * 1024 * 1024
+                    for pull_url, pull_tok, pull_host in src_helper.get_download_targets():
+                        offset = 0
+                        failed_target = False
+                        while offset < zip_size:
+                            if stop_ev.is_set():
+                                raise InterruptedError("Stopped")
+                            slice_len = min(pull_chunk, zip_size - offset)
+                            sep = "&" if "?" in pull_url else "?"
+                            slice_url = f"{pull_url}{sep}offset={offset}&length={slice_len}"
+                            slice_ok = False
+                            for _attempt in range(3):
+                                try:
+                                    await dst_helper.pull_zip(
+                                        slice_url,
+                                        pull_tok,
+                                        remote_zip_name,
+                                        host_header=pull_host,
+                                        offset=offset,
+                                        expected_len=slice_len,
+                                    )
+                                    slice_ok = True
+                                    break
+                                except InterruptedError:
+                                    raise
+                                except Exception:
+                                    pass
+                            if not slice_ok:
+                                failed_target = True
+                                break
+                            offset += slice_len
+                            pct = 45 + int((offset / zip_size) * 38)
+                            self._set_step(
+                                job_id,
+                                "transfer_files",
+                                progress_pct=min(83, pct),
+                                message=f"Pulling zip server-to-server: {offset // (1024 * 1024)} / {max(1, zip_size // (1024 * 1024))} MB...",
+                            )
+                        if not failed_target and offset >= zip_size:
+                            pulled = True
+                            self._log(
+                                job_id,
+                                f"Direct server-to-server zip transfer completed ({zip_size} bytes)",
+                                "transfer_files",
+                                secrets_list=all_secrets,
+                            )
+                            break
+                else:
+                    for pull_url, pull_tok, pull_host in src_helper.get_download_targets():
+                        try:
+                            await dst_helper.pull_zip(pull_url, pull_tok, remote_zip_name, host_header=pull_host)
+                            pulled = True
+                            self._log(
+                                job_id,
+                                "Direct server-to-server zip transfer completed",
+                                "transfer_files",
+                                secrets_list=all_secrets,
+                            )
+                            break
+                        except InterruptedError:
+                            raise
+                        except Exception:
+                            pass
 
             if not pulled:
                 self._set_step(
                     job_id,
                     "transfer_files",
                     progress_pct=45,
-                    message=f"Downloading zip archive ({zip_info['zip_size']} bytes, {zip_info['files']} files)...",
+                    message=f"Downloading zip archive ({zip_size} bytes, {zip_info['files']} files)...",
                 )
                 with tempfile.TemporaryDirectory() as tmpdir:
                     local_zip = Path(tmpdir) / "bundle.zip"
-                    await src_helper.download_zip(local_zip, stop_event=stop_ev)
+                    dl_params = inspect.signature(src_helper.download_zip).parameters
+                    if "expected_size" in dl_params and zip_size > 0:
+                        def _dl_prog(done_b: int, tot_b: int) -> None:
+                            pct = 45 + int((done_b / tot_b) * 19) if tot_b > 0 else 55
+                            self._set_step(
+                                job_id,
+                                "transfer_files",
+                                progress_pct=min(64, pct),
+                                message=f"Downloading zip: {done_b // (1024 * 1024)} / {max(1, tot_b // (1024 * 1024))} MB...",
+                            )
+
+                        await src_helper.download_zip(
+                            local_zip,
+                            progress_cb=_dl_prog,
+                            stop_event=stop_ev,
+                            expected_size=zip_size,
+                            expected_sha256=zip_sha256,
+                        )
+                    else:
+                        await src_helper.download_zip(local_zip, stop_event=stop_ev)
 
                     if hasattr(dst_helper, "upload_zip_chunked"):
                         self._set_step(
@@ -889,16 +961,18 @@ class MigrationOrchestrator:
                 extract_errors: list[str] = []
                 start_idx = 0
                 batch_limit = 1000
-                zip_sha256 = zip_info.get("zip_sha256", "")
+                has_exp_size = "expected_size" in extract_params
                 while True:
                     if stop_ev.is_set():
                         raise InterruptedError("Stopped")
-                    batch = await dst_helper.extract_zip(
-                        remote_zip_name,
-                        start=start_idx,
-                        limit=batch_limit,
-                        expected_sha256=zip_sha256 if start_idx == 0 else "",
-                    )
+                    ext_kwargs: dict[str, Any] = {
+                        "start": start_idx,
+                        "limit": batch_limit,
+                        "expected_sha256": zip_sha256 if start_idx == 0 else "",
+                    }
+                    if has_exp_size:
+                        ext_kwargs["expected_size"] = zip_size if start_idx == 0 else 0
+                    batch = await dst_helper.extract_zip(remote_zip_name, **ext_kwargs)
                     dst_manifest.update(batch.get("manifest") or {})
                     if batch.get("errors"):
                         extract_errors.extend(str(e) for e in batch["errors"])

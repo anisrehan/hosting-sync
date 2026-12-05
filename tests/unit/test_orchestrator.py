@@ -728,3 +728,99 @@ async def test_orchestrator_extract_failure_does_not_fallback_while_ping_failure
     await orch2._tasks[job2]
     assert store2.get_migration_job(job2).status == "ready_for_cutover"
     assert relay_calls == ["ran"]
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_sliced_zip_pull_and_expected_size(tmp_path):
+    MockMigrationAdapter.calls = []
+    pull_slices: list[tuple[int, int, str]] = []
+    extract_seen: list[tuple[int, int, str]] = []
+    target_webroot: dict[str, str] = {}
+
+    class UapiTargetAdapter(MockMigrationAdapter):
+        async def create_temp_ftp(self, account_id, domain="", docroot=""):
+            if self.auth.panel_type == "cpanel":
+                raise AssertionError("create_temp_ftp should not be called on UAPI target")
+            return await super().create_temp_ftp(account_id, domain=domain, docroot=docroot)
+
+        async def write_webroot_file(self, account_id, rel_path, content, docroot=""):
+            target_webroot[rel_path] = content
+
+        async def read_webroot_file(self, account_id, rel_path, docroot=""):
+            return target_webroot[rel_path]
+
+        async def delete_webroot_file(self, account_id, rel_path, docroot=""):
+            target_webroot.pop(rel_path, None)
+
+    total_zip = 20 * 1024 * 1024
+
+    class SlicedHelper(MockPhpHelper):
+        def __init__(self, ftp_creds, domain, server_ip=""):
+            super().__init__(ftp_creds, domain, server_ip=server_ip)
+            self.token = "tok_slice"
+            self.filename = "_hs_slice.php"
+
+        def render_script(self):
+            return "<?php // slice helper"
+
+        def mark_deployed(self):
+            pass
+
+        async def ping(self):
+            return {"ok": True, "has_zip": True}
+
+        async def create_zip(self):
+            return {
+                "files": 1,
+                "bytes": 100,
+                "zip_size": total_zip,
+                "zip_sha256": "slicessha256",
+                "zip_name": "_hs_b.zip",
+                "manifest": {"wp-config.php": {"size": 100}},
+                "configs": {
+                    "wp-config.php": "define('DB_NAME', 'wp_arp');\ndefine('DB_USER', 'wp_u1');\ndefine('DB_PASSWORD', 'RecoveredPw!');"
+                },
+            }
+
+        def get_download_targets(self):
+            return [(f"https://{self.domain}/{self.filename}?action=zip_download", self.token, "")]
+
+        async def pull_zip(self, src_url, src_token, zip_name, host_header="", *, offset=0, expected_len=0):
+            pull_slices.append((offset, expected_len, src_url))
+            return {"ok": True, "written": expected_len, "bytes": offset + expected_len}
+
+        async def extract_zip(self, zip_name, *, start=0, limit=0, expected_sha256="", expected_size=0):
+            extract_seen.append((start, expected_size, expected_sha256))
+            target_webroot["wp-config.php"] = "define('DB_NAME', 'wp_arp');\ndefine('DB_USER', 'wp_u1');\ndefine('DB_PASSWORD', 'RecoveredPw!');"
+            return {
+                "files": 1,
+                "extracted": 1,
+                "next_index": 1,
+                "total": 1,
+                "done": True,
+                "manifest": {"wp-config.php": {"size": 100}},
+                "errors": [],
+            }
+
+    store = StateStore(db_path=tmp_path / "orch_sliced.db")
+    src_id = store.create_server("Plesk", ServerAuth(panel_type="plesk", host="s7.example.com", port=8443, username="webcare", password="pw"))
+    dst_id = store.create_server("cPanel", ServerAuth(panel_type="cpanel", host="s75.example.com", port=2087, username="webcare", password="pw"))
+
+    orch = MigrationOrchestrator(
+        store=store,
+        adapter_factory=lambda auth: UapiTargetAdapter(auth) if auth.panel_type == "cpanel" else MockMigrationAdapter(auth),
+        php_helper_factory=SlicedHelper,
+        imap_sync_fn=_fake_imap_sync,
+        imap_verify_fn=_fake_imap_verify,
+    )
+    job_id = await orch.build_plan(src_id, dst_id, "arp.pk", "arp", "arp.pk", "Basic", "auto_generate")
+    orch.start_job(job_id)
+    await orch._tasks[job_id]
+
+    assert store.get_migration_job(job_id).status == "ready_for_cutover"
+    assert [(o, ln) for o, ln, _ in pull_slices] == [
+        (0, 16 * 1024 * 1024),
+        (16 * 1024 * 1024, 4 * 1024 * 1024),
+    ]
+    assert "offset=0&length=16777216" in pull_slices[0][2]
+    assert extract_seen == [(0, total_zip, "slicessha256")]
