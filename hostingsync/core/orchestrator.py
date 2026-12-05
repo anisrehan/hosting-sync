@@ -311,12 +311,9 @@ class MigrationOrchestrator:
             if st.status not in ("done", "skipped"):
                 if stop_ev.is_set():
                     raise InterruptedError("Stopped")
-                self._set_step(job_id, "transfer_files", status="running", progress_pct=5, message="Creating source FTP relay...", mark_started=True)
+                self._set_step(job_id, "transfer_files", status="running", progress_pct=5, message="Preparing file transfer...", mark_started=True)
                 src_docroot = detail.domains[0].docroot if detail.domains else ""
-                src_ftp = await src_adapter.create_temp_ftp(src_account_id, domain=detail.summary.primary_domain, docroot=src_docroot)
-                self._set_step(job_id, "transfer_files", progress_pct=8, message="Source FTP ready; creating target FTP relay...")
-                dst_ftp = await dst_adapter.create_temp_ftp(dst_account_id, domain=job.target_domain, docroot="")
-                all_secrets.extend([src_ftp.password, dst_ftp.password])
+                ftp_holder: dict[str, Any] = {"src": None, "dst": None}
                 try:
                     relay_res = None
                     try:
@@ -324,8 +321,10 @@ class MigrationOrchestrator:
                             job_id=job_id,
                             src_adapter=src_adapter,
                             dst_adapter=dst_adapter,
-                            src_ftp=src_ftp,
-                            dst_ftp=dst_ftp,
+                            src_account_id=src_account_id,
+                            dst_account_id=dst_account_id,
+                            src_docroot=src_docroot,
+                            ftp_holder=ftp_holder,
                             src_domain=detail.summary.primary_domain,
                             dst_domain=job.target_domain,
                             src_ip_hint=detail.summary.ip or "",
@@ -345,16 +344,35 @@ class MigrationOrchestrator:
                         relay_res = None
 
                     if relay_res is None:
+                        if ftp_holder["src"] is None:
+                            self._set_step(job_id, "transfer_files", progress_pct=6, message="Creating source FTP relay...")
+                            ftp_holder["src"] = await src_adapter.create_temp_ftp(
+                                src_account_id, domain=detail.summary.primary_domain, docroot=src_docroot
+                            )
+                            all_secrets.append(ftp_holder["src"].password)
+                        if ftp_holder["dst"] is None:
+                            self._set_step(job_id, "transfer_files", progress_pct=8, message="Source FTP ready; creating target FTP relay...")
+                            ftp_holder["dst"] = await dst_adapter.create_temp_ftp(
+                                dst_account_id, domain=job.target_domain, docroot=""
+                            )
+                            all_secrets.append(ftp_holder["dst"].password)
+
                         def _ftp_prog(done_cnt: int, tot_cnt: int, msg: str) -> None:
                             pct = max(15, min(99, 15 + int((done_cnt / tot_cnt) * 84))) if tot_cnt > 0 else 10
                             self._set_step(job_id, "transfer_files", progress_pct=pct, message=msg)
 
-                        relay_res = await asyncio.to_thread(self._relay_fn, src_ftp, dst_ftp, _ftp_prog, stop_ev)
+                        relay_res = await asyncio.to_thread(
+                            self._relay_fn, ftp_holder["src"], ftp_holder["dst"], _ftp_prog, stop_ev
+                        )
                 finally:
-                    if src_ftp.temporary:
-                        await src_adapter.delete_temp_ftp(src_account_id, src_ftp.username, detail.summary.primary_domain)
-                    if dst_ftp.temporary:
-                        await dst_adapter.delete_temp_ftp(dst_account_id, dst_ftp.username, job.target_domain)
+                    if ftp_holder["src"] and ftp_holder["src"].temporary:
+                        await src_adapter.delete_temp_ftp(
+                            src_account_id, ftp_holder["src"].username, detail.summary.primary_domain
+                        )
+                    if ftp_holder["dst"] and ftp_holder["dst"].temporary:
+                        await dst_adapter.delete_temp_ftp(
+                            dst_account_id, ftp_holder["dst"].username, job.target_domain
+                        )
 
                 configs: dict[str, str] = relay_res.get("configs") or {}
                 for cfg_path, cfg_text in configs.items():
@@ -433,24 +451,36 @@ class MigrationOrchestrator:
                         **creds["db_passwords"],
                         **{plan.db_user_map.get(k, k): v for k, v in creds["db_passwords"].items()},
                     }
-                    dst_ftp = await dst_adapter.create_temp_ftp(dst_account_id, domain=job.target_domain, docroot="")
-                    try:
-                        def _rewrite_configs():
-                            with self._ftp_client_factory(dst_ftp) as ftp:
-                                for cpath in cfg_paths:
-                                    try:
-                                        raw = ftp.download_bytes(cpath).decode("utf-8", errors="replace")
-                                        updated, changed = rewrite_config_db_credentials(
-                                            cpath, raw, plan.db_name_map, plan.db_user_map, pass_map
-                                        )
-                                        if changed:
-                                            ftp.upload_bytes(cpath, updated.encode("utf-8"))
-                                    except Exception:
-                                        pass
-                        await asyncio.to_thread(_rewrite_configs)
-                    finally:
-                        if dst_ftp.temporary:
-                            await dst_adapter.delete_temp_ftp(dst_account_id, dst_ftp.username, job.target_domain)
+                    if hasattr(dst_adapter, "read_webroot_file") and hasattr(dst_adapter, "write_webroot_file"):
+                        for cpath in cfg_paths:
+                            try:
+                                raw = await dst_adapter.read_webroot_file(dst_account_id, cpath, docroot="")
+                                updated, changed = rewrite_config_db_credentials(
+                                    cpath, raw, plan.db_name_map, plan.db_user_map, pass_map
+                                )
+                                if changed:
+                                    await dst_adapter.write_webroot_file(dst_account_id, cpath, updated, docroot="")
+                            except Exception:
+                                pass
+                    else:
+                        dst_ftp = await dst_adapter.create_temp_ftp(dst_account_id, domain=job.target_domain, docroot="")
+                        try:
+                            def _rewrite_configs():
+                                with self._ftp_client_factory(dst_ftp) as ftp:
+                                    for cpath in cfg_paths:
+                                        try:
+                                            raw = ftp.download_bytes(cpath).decode("utf-8", errors="replace")
+                                            updated, changed = rewrite_config_db_credentials(
+                                                cpath, raw, plan.db_name_map, plan.db_user_map, pass_map
+                                            )
+                                            if changed:
+                                                ftp.upload_bytes(cpath, updated.encode("utf-8"))
+                                        except Exception:
+                                            pass
+                            await asyncio.to_thread(_rewrite_configs)
+                        finally:
+                            if dst_ftp.temporary:
+                                await dst_adapter.delete_temp_ftp(dst_account_id, dst_ftp.username, job.target_domain)
 
                 msg = f"Provisioned {len(detail.databases)} database(s)"
                 self._log(job_id, msg, "provision_databases", secrets_list=all_secrets)
@@ -465,8 +495,17 @@ class MigrationOrchestrator:
                     self._set_step(job_id, "transfer_databases", status="done", progress_pct=100, message="No databases to copy", mark_started=True, mark_finished=True)
                 else:
                     self._set_step(job_id, "transfer_databases", status="running", progress_pct=10, message="Deploying DB transfer helpers...", mark_started=True)
-                    src_ftp = await src_adapter.create_temp_ftp(src_account_id, domain=detail.summary.primary_domain, docroot="")
-                    dst_ftp = await dst_adapter.create_temp_ftp(dst_account_id, domain=job.target_domain, docroot="")
+                    src_docroot = detail.domains[0].docroot if detail.domains else ""
+                    src_ftp = (
+                        None
+                        if hasattr(src_adapter, "write_webroot_file")
+                        else await src_adapter.create_temp_ftp(src_account_id, domain=detail.summary.primary_domain, docroot=src_docroot)
+                    )
+                    dst_ftp = (
+                        None
+                        if hasattr(dst_adapter, "write_webroot_file")
+                        else await dst_adapter.create_temp_ftp(dst_account_id, domain=job.target_domain, docroot="")
+                    )
                     src_ip = detail.summary.ip or await src_adapter.get_server_ip()
                     dst_ip = await dst_adapter.get_server_ip()
                     src_helper = self._php_helper_factory(src_ftp, detail.summary.primary_domain, server_ip=src_ip)
@@ -474,8 +513,8 @@ class MigrationOrchestrator:
                     src_stats: dict[str, dict] = {}
                     dst_stats: dict[str, dict] = {}
                     try:
-                        await asyncio.to_thread(src_helper.deploy)
-                        await asyncio.to_thread(dst_helper.deploy)
+                        await self._deploy_helper(src_adapter, src_account_id, src_helper, docroot=src_docroot)
+                        await self._deploy_helper(dst_adapter, dst_account_id, dst_helper, docroot="")
                         total_dbs = len(detail.databases)
                         for idx, db in enumerate(detail.databases, start=1):
                             if stop_ev.is_set():
@@ -498,11 +537,11 @@ class MigrationOrchestrator:
                                 message=f"Transferred {db.name} -> {dst_db} ({idx}/{total_dbs})",
                             )
                     finally:
-                        await src_helper.cleanup()
-                        await dst_helper.cleanup()
-                        if src_ftp.temporary:
+                        await self._cleanup_helper(src_adapter, src_account_id, src_helper, docroot=src_docroot)
+                        await self._cleanup_helper(dst_adapter, dst_account_id, dst_helper, docroot="")
+                        if src_ftp and src_ftp.temporary:
                             await src_adapter.delete_temp_ftp(src_account_id, src_ftp.username, detail.summary.primary_domain)
-                        if dst_ftp.temporary:
+                        if dst_ftp and dst_ftp.temporary:
                             await dst_adapter.delete_temp_ftp(dst_account_id, dst_ftp.username, job.target_domain)
 
                     msg = f"Copied {len(detail.databases)} database(s)"
@@ -691,14 +730,34 @@ class MigrationOrchestrator:
             self.store.update_migration_job_status(job_id, "failed")
             self._emit(job_id, "job", {"status": "failed", "error": err_msg})
 
+    async def _deploy_helper(self, adapter, account_id: str, helper, docroot: str = "") -> None:
+        if hasattr(adapter, "write_webroot_file") and hasattr(helper, "render_script"):
+            await adapter.write_webroot_file(account_id, helper.filename, helper.render_script(), docroot=docroot)
+            helper.mark_deployed()
+        else:
+            await asyncio.to_thread(helper.deploy)
+
+    async def _cleanup_helper(self, adapter, account_id: str, helper, docroot: str = "") -> None:
+        try:
+            await helper.cleanup()
+        except Exception:
+            pass
+        if hasattr(adapter, "delete_webroot_file") and hasattr(helper, "filename"):
+            try:
+                await adapter.delete_webroot_file(account_id, helper.filename, docroot=docroot)
+            except Exception:
+                pass
+
     async def _try_fast_zip_transfer(
         self,
         *,
         job_id: int,
         src_adapter: PanelAdapter,
         dst_adapter: PanelAdapter,
-        src_ftp,
-        dst_ftp,
+        src_account_id: str,
+        dst_account_id: str,
+        src_docroot: str,
+        ftp_holder: dict[str, Any],
         src_domain: str,
         dst_domain: str,
         src_ip_hint: str,
@@ -707,18 +766,32 @@ class MigrationOrchestrator:
     ) -> Optional[dict]:
         src_ip = src_ip_hint or await src_adapter.get_server_ip()
         dst_ip = await dst_adapter.get_server_ip()
-        src_helper = self._php_helper_factory(src_ftp, src_domain, server_ip=src_ip)
-        dst_helper = self._php_helper_factory(dst_ftp, dst_domain, server_ip=dst_ip)
+
+        if not hasattr(src_adapter, "write_webroot_file") and ftp_holder["src"] is None:
+            ftp_holder["src"] = await src_adapter.create_temp_ftp(
+                src_account_id, domain=src_domain, docroot=src_docroot
+            )
+            all_secrets.append(ftp_holder["src"].password)
+
+        src_helper = self._php_helper_factory(ftp_holder["src"], src_domain, server_ip=src_ip)
+        dst_helper = self._php_helper_factory(ftp_holder["dst"], dst_domain, server_ip=dst_ip)
         if not (hasattr(src_helper, "create_zip") and hasattr(dst_helper, "extract_zip")):
             return None
+
+        if not hasattr(dst_adapter, "write_webroot_file") and ftp_holder["dst"] is None:
+            ftp_holder["dst"] = await dst_adapter.create_temp_ftp(
+                dst_account_id, domain=dst_domain, docroot=""
+            )
+            all_secrets.append(ftp_holder["dst"].password)
+            dst_helper = self._php_helper_factory(ftp_holder["dst"], dst_domain, server_ip=dst_ip)
 
         src_deployed = False
         dst_deployed = False
         try:
             self._set_step(job_id, "transfer_files", progress_pct=10, message="Deploying PHP zip helpers on source and target...")
-            await asyncio.to_thread(src_helper.deploy)
+            await self._deploy_helper(src_adapter, src_account_id, src_helper, docroot=src_docroot)
             src_deployed = True
-            await asyncio.to_thread(dst_helper.deploy)
+            await self._deploy_helper(dst_adapter, dst_account_id, dst_helper, docroot="")
             dst_deployed = True
 
             src_ping = await src_helper.ping()
@@ -728,25 +801,76 @@ class MigrationOrchestrator:
 
             self._set_step(job_id, "transfer_files", progress_pct=20, message="Creating zip archive on source server...")
             zip_info = await src_helper.create_zip()
+            remote_zip_name = f"_hs_{secrets.token_hex(8)}.zip"
+            pulled = False
 
-            self._set_step(
-                job_id,
-                "transfer_files",
-                progress_pct=45,
-                message=f"Downloading zip archive ({zip_info['zip_size']} bytes, {zip_info['files']} files)...",
-            )
-            with tempfile.TemporaryDirectory() as tmpdir:
-                local_zip = Path(tmpdir) / "bundle.zip"
-                await src_helper.download_zip(local_zip, stop_event=stop_ev)
+            if hasattr(dst_helper, "pull_zip") and hasattr(src_helper, "get_download_targets"):
+                self._set_step(
+                    job_id,
+                    "transfer_files",
+                    progress_pct=45,
+                    message=f"Transferring zip directly server-to-server ({zip_info['zip_size']} bytes, {zip_info['files']} files)...",
+                )
+                for pull_url, pull_tok, pull_host in src_helper.get_download_targets():
+                    try:
+                        await dst_helper.pull_zip(pull_url, pull_tok, remote_zip_name, host_header=pull_host)
+                        pulled = True
+                        self._log(
+                            job_id,
+                            "Direct server-to-server zip transfer completed",
+                            "transfer_files",
+                            secrets_list=all_secrets,
+                        )
+                        break
+                    except InterruptedError:
+                        raise
+                    except Exception:
+                        pass
 
-                self._set_step(job_id, "transfer_files", progress_pct=65, message="Uploading zip archive to target via FTP...")
-                remote_zip_name = f"_hs_{secrets.token_hex(8)}.zip"
+            if not pulled:
+                self._set_step(
+                    job_id,
+                    "transfer_files",
+                    progress_pct=45,
+                    message=f"Downloading zip archive ({zip_info['zip_size']} bytes, {zip_info['files']} files)...",
+                )
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    local_zip = Path(tmpdir) / "bundle.zip"
+                    await src_helper.download_zip(local_zip, stop_event=stop_ev)
 
-                def _upload_zip() -> None:
-                    with self._ftp_client_factory(dst_ftp) as ftp:
-                        ftp.upload_file(remote_zip_name, local_zip)
+                    if hasattr(dst_helper, "upload_zip_chunked"):
+                        self._set_step(
+                            job_id,
+                            "transfer_files",
+                            progress_pct=65,
+                            message="Uploading zip archive to target via HTTPS chunks...",
+                        )
 
-                await asyncio.to_thread(_upload_zip)
+                        def _up_prog(sent: int, total: int) -> None:
+                            pct = 65 + int((sent / total) * 19) if total > 0 else 80
+                            self._set_step(
+                                job_id,
+                                "transfer_files",
+                                progress_pct=min(84, pct),
+                                message=f"Uploading zip via HTTPS ({sent}/{total} bytes)...",
+                            )
+
+                        await dst_helper.upload_zip_chunked(
+                            remote_zip_name, local_zip, progress_cb=_up_prog, stop_event=stop_ev
+                        )
+                    else:
+                        self._set_step(job_id, "transfer_files", progress_pct=65, message="Uploading zip archive to target via FTP...")
+                        if ftp_holder["dst"] is None:
+                            ftp_holder["dst"] = await dst_adapter.create_temp_ftp(
+                                dst_account_id, domain=dst_domain, docroot=""
+                            )
+                            all_secrets.append(ftp_holder["dst"].password)
+
+                        def _upload_zip() -> None:
+                            with self._ftp_client_factory(ftp_holder["dst"]) as ftp:
+                                ftp.upload_file(remote_zip_name, local_zip)
+
+                        await asyncio.to_thread(_upload_zip)
 
             self._set_step(job_id, "transfer_files", progress_pct=85, message="Extracting archive on target server...")
             ext_info = await dst_helper.extract_zip(remote_zip_name)
@@ -765,12 +889,6 @@ class MigrationOrchestrator:
             }
         finally:
             if src_deployed:
-                try:
-                    await src_helper.cleanup()
-                except Exception:
-                    pass
+                await self._cleanup_helper(src_adapter, src_account_id, src_helper, docroot=src_docroot)
             if dst_deployed:
-                try:
-                    await dst_helper.cleanup()
-                except Exception:
-                    pass
+                await self._cleanup_helper(dst_adapter, dst_account_id, dst_helper, docroot="")

@@ -285,3 +285,48 @@ async def test_cpanel_create_account_recovers_after_read_timeout(monkeypatch):
         "username": "newacct",
         "verified_after_timeout": True,
     }
+
+
+@pytest.mark.asyncio
+async def test_cpanel_uapi_fileman_webroot_ops():
+    from urllib.parse import parse_qs
+
+    recorded: list[tuple[str, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/login/":
+            return httpx.Response(200, json={"status": 1, "security_token": "/cpsess99887766"})
+        if path.endswith("/json-api/cpanel"):
+            assert request.method == "POST"
+            form = {k: v[0] for k, v in parse_qs(request.content.decode("utf-8"), keep_blank_values=True).items()}
+            mod = form.get("cpanel_jsonapi_module")
+            func = form.get("cpanel_jsonapi_func")
+            recorded.append((f"{mod}::{func}", form))
+            if mod == "Fileman" and func == "get_file_content":
+                return httpx.Response(200, json={"result": {"status": 1, "data": {"content": "<?php // wp"}}})
+            return httpx.Response(200, json={"result": {"status": 1, "data": {}}})
+        return httpx.Response(404)
+
+    auth = ServerAuth(
+        panel_type="cpanel",
+        host="s75b.example.com",
+        port=2087,
+        auth_method="login",
+        username="webcare",
+        password="secret",
+    )
+    adapter = CPanelAdapter(auth, transport=httpx.MockTransport(handler))
+    await adapter.write_webroot_file("newacct", "app/etc/env.php", "<?php return [];", docroot="/home/newacct/public_html")
+    content = await adapter.read_webroot_file("newacct", "wp-config.php")
+    await adapter.delete_webroot_file("newacct", "_hs_tmp.php")
+
+    assert content == "<?php // wp"
+    assert recorded[0][0] == "Fileman::save_file_content"
+    assert recorded[0][1]["dir"] == "public_html/app/etc"
+    assert recorded[0][1]["file"] == "env.php"
+    assert recorded[1][0] == "Fileman::get_file_content"
+    assert recorded[1][1]["dir"] == "public_html"
+    assert recorded[1][1]["file"] == "wp-config.php"
+    assert recorded[2][0] == "Fileman::trash"
+    assert recorded[2][1]["path"] == "public_html/_hs_tmp.php"

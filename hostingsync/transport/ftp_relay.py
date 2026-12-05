@@ -16,7 +16,7 @@ _MAX_CONFIG_BYTES = 1024 * 1024
 
 
 class _ReusedFTP_TLS(ftplib.FTP_TLS):
-    """FTP_TLS subclass that reuses the control TLS session on data connections (Pure-FTPd/ProFTPD)."""
+    """FTP_TLS subclass reusing control TLS session and avoiding conn.unwrap() deadlocks on Pure-FTPd."""
 
     def ntransfercmd(self, cmd, rest=None):
         conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
@@ -27,6 +27,52 @@ class _ReusedFTP_TLS(ftplib.FTP_TLS):
                 session=getattr(self.sock, "session", None),
             )
         return conn, size
+
+    def storbinary(self, cmd, fp, blocksize=8192, callback=None, rest=None):
+        self.voidcmd("TYPE I")
+        with self.transfercmd(cmd, rest) as conn:
+            while buf := fp.read(blocksize):
+                conn.sendall(buf)
+                if callback:
+                    callback(buf)
+        return self.voidresp()
+
+    def retrbinary(self, cmd, callback, blocksize=8192, rest=None):
+        self.voidcmd("TYPE I")
+        with self.transfercmd(cmd, rest) as conn:
+            while data := conn.recv(blocksize):
+                callback(data)
+            if isinstance(conn, ssl.SSLSocket):
+                try:
+                    conn.settimeout(2.0)
+                    conn.unwrap()
+                except Exception:
+                    pass
+        return self.voidresp()
+
+    def retrlines(self, cmd, callback=None):
+        if callback is None:
+            callback = print
+        self.sendcmd("TYPE A")
+        with self.transfercmd(cmd) as conn, conn.makefile("r", encoding=self.encoding) as fp:
+            while True:
+                line = fp.readline(self.maxline + 1)
+                if len(line) > self.maxline:
+                    raise ftplib.Error(f"got more than {self.maxline} bytes")
+                if not line:
+                    break
+                if line.endswith("\r\n"):
+                    line = line[:-2]
+                elif line.endswith("\n"):
+                    line = line[:-1]
+                callback(line)
+            if isinstance(conn, ssl.SSLSocket):
+                try:
+                    conn.settimeout(2.0)
+                    conn.unwrap()
+                except Exception:
+                    pass
+        return self.voidresp()
 
 
 class FtpClient:

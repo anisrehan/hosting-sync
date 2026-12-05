@@ -249,6 +249,136 @@ if ($action === 'zip_extract') {
     exit;
 }
 
+if ($action === 'zip_pull') {
+    header('Content-Type: application/json');
+    $raw = file_get_contents('php://input');
+    $payload = json_decode($raw, true);
+    $url = isset($payload['url']) ? (string)$payload['url'] : '';
+    $tok = isset($payload['token']) ? (string)$payload['token'] : '';
+    $host_hdr = isset($payload['host_header']) ? (string)$payload['host_header'] : '';
+    $zip_name = isset($payload['zip_name']) ? (string)$payload['zip_name'] : '';
+    if (!preg_match('/^_hs_[a-f0-9]+\.zip$/', $zip_name) || !preg_match('#^https?://#i', $url)) {
+        http_response_code(400);
+        echo json_encode(['ok' => false, 'error' => 'Invalid url or zip_name']);
+        exit;
+    }
+    $dest = __DIR__ . DIRECTORY_SEPARATOR . $zip_name;
+    @unlink($dest);
+    $hdrs = ['X-HS-Token: ' . $tok];
+    if ($host_hdr !== '') {
+        $hdrs[] = 'Host: ' . $host_hdr;
+    }
+    $err_msg = '';
+    $http_code = 0;
+    if (function_exists('curl_init')) {
+        $fp = @fopen($dest, 'wb');
+        if (!$fp) {
+            http_response_code(500);
+            echo json_encode(['ok' => false, 'error' => 'Cannot open target zip for writing']);
+            exit;
+        }
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [
+            CURLOPT_FILE => $fp,
+            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_SSL_VERIFYPEER => false,
+            CURLOPT_SSL_VERIFYHOST => false,
+            CURLOPT_CONNECTTIMEOUT => 20,
+            CURLOPT_TIMEOUT => 300,
+            CURLOPT_HTTPHEADER => $hdrs,
+        ]);
+        $ok_exec = curl_exec($ch);
+        $http_code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $curl_err = curl_error($ch);
+        curl_close($ch);
+        fclose($fp);
+        if (!$ok_exec || $http_code !== 200) {
+            $err_msg = 'curl HTTP ' . $http_code . ($curl_err ? ': ' . $curl_err : '');
+        }
+    } else {
+        $ctx = stream_context_create([
+            'http' => [
+                'method' => 'GET',
+                'header' => implode("\r\n", $hdrs) . "\r\n",
+                'timeout' => 300,
+                'ignore_errors' => true,
+            ],
+            'ssl' => [
+                'verify_peer' => false,
+                'verify_peer_name' => false,
+            ],
+        ]);
+        $in_fp = @fopen($url, 'rb', false, $ctx);
+        if (!$in_fp) {
+            $err_msg = 'stream open failed';
+        } else {
+            if (isset($http_response_header) && is_array($http_response_header) && isset($http_response_header[0])) {
+                if (preg_match('/\s(\d{3})\s/', $http_response_header[0], $m)) {
+                    $http_code = (int)$m[1];
+                }
+            }
+            $out_fp = @fopen($dest, 'wb');
+            if (!$out_fp) {
+                fclose($in_fp);
+                $err_msg = 'Cannot open target zip for writing';
+            } else {
+                stream_copy_to_stream($in_fp, $out_fp);
+                fclose($out_fp);
+                fclose($in_fp);
+                if ($http_code !== 200) {
+                    $err_msg = 'HTTP ' . $http_code;
+                }
+            }
+        }
+    }
+    $sz = @is_file($dest) ? (int)@filesize($dest) : 0;
+    if ($err_msg !== '' || $sz <= 0) {
+        @unlink($dest);
+        http_response_code(502);
+        echo json_encode(['ok' => false, 'error' => $err_msg !== '' ? $err_msg : 'Downloaded zip is empty']);
+        exit;
+    }
+    echo json_encode(['ok' => true, 'bytes' => $sz]);
+    exit;
+}
+
+if ($action === 'zip_upload_chunk') {
+    header('Content-Type: application/json');
+    $zip_name = isset($_GET['zip_name']) ? (string)$_GET['zip_name'] : '';
+    $offset_raw = isset($_GET['offset']) ? (string)$_GET['offset'] : '0';
+    if (!preg_match('/^_hs_[a-f0-9]+\.zip$/', $zip_name) || !ctype_digit($offset_raw)) {
+        http_response_code(400);
+        echo json_encode(['ok' => false, 'error' => 'Invalid zip_name or offset']);
+        exit;
+    }
+    $offset = (int)$offset_raw;
+    $chunk = file_get_contents('php://input');
+    if ($chunk === false) {
+        http_response_code(400);
+        echo json_encode(['ok' => false, 'error' => 'Failed to read chunk']);
+        exit;
+    }
+    $dest = __DIR__ . DIRECTORY_SEPARATOR . $zip_name;
+    $mode = ($offset === 0) ? 'wb' : 'c+b';
+    $fh = @fopen($dest, $mode);
+    if (!$fh) {
+        http_response_code(500);
+        echo json_encode(['ok' => false, 'error' => 'Cannot open zip chunk destination']);
+        exit;
+    }
+    if ($offset > 0 && fseek($fh, $offset) !== 0) {
+        fclose($fh);
+        http_response_code(500);
+        echo json_encode(['ok' => false, 'error' => 'Failed to seek zip destination']);
+        exit;
+    }
+    $written = fwrite($fh, $chunk);
+    fclose($fh);
+    $sz = @is_file($dest) ? (int)@filesize($dest) : 0;
+    echo json_encode(['ok' => true, 'written' => (int)$written, 'size' => $sz]);
+    exit;
+}
+
 if ($action === 'verify_files') {
     header('Content-Type: application/json');
     $raw = file_get_contents('php://input');
@@ -403,7 +533,7 @@ class PhpHelperClient:
 
     def __init__(
         self,
-        ftp_creds: FtpCredentials,
+        ftp_creds: Optional[FtpCredentials],
         domain: str,
         server_ip: str = "",
         transport: Optional[httpx.AsyncBaseTransport] = None,
@@ -418,14 +548,22 @@ class PhpHelperClient:
         self._base_url: Optional[str] = None
         self._base_headers: dict[str, str] = {}
 
+    def render_script(self) -> str:
+        return render_php_helper(self.token)
+
+    def mark_deployed(self) -> None:
+        self._uploaded = True
+
     def deploy(self) -> None:
-        script = render_php_helper(self.token).encode("utf-8")
+        if not self.ftp_creds:
+            raise RuntimeError("No FTP credentials configured for PHP helper deploy.")
+        script = self.render_script().encode("utf-8")
         with FtpClient(self.ftp_creds) as ftp:
             ftp.upload_bytes(self.filename, script)
         self._uploaded = True
 
     def cleanup_ftp(self) -> None:
-        if self._uploaded:
+        if self._uploaded and self.ftp_creds:
             with FtpClient(self.ftp_creds) as ftp:
                 ftp.delete_file(self.filename)
             self._uploaded = False
@@ -567,6 +705,97 @@ class PhpHelperClient:
             "files": int(payload.get("files") or 0),
             "manifest": payload.get("manifest") or {},
         }
+
+    def get_download_targets(self) -> list[tuple[str, str, str]]:
+        primary_url = f"https://{self.domain}/{self.filename}?action=zip_download"
+        targets: list[tuple[str, str, str]] = [(primary_url, self.token, "")]
+        if self._base_url:
+            alt_url = f"{self._base_url}?action=zip_download"
+            alt_host = self._base_headers.get("Host", "")
+            if (alt_url, self.token, alt_host) not in targets:
+                targets.append((alt_url, self.token, alt_host))
+        return targets
+
+    async def pull_zip(
+        self, src_url: str, src_token: str, zip_name: str, host_header: str = ""
+    ) -> dict:
+        resp = await self._request(
+            "POST",
+            "zip_pull",
+            json_body={
+                "url": src_url,
+                "token": src_token,
+                "host_header": host_header,
+                "zip_name": zip_name,
+            },
+        )
+        payload = resp.json()
+        if not payload.get("ok"):
+            raise RuntimeError(payload.get("error") or "PHP zip_pull failed.")
+        return payload
+
+    async def upload_zip_chunked(
+        self,
+        zip_name: str,
+        local_path: Path,
+        chunk_size: int = 1024 * 1024,
+        progress_cb: Optional[Callable[[int, int], None]] = None,
+        stop_event: Optional[threading.Event] = None,
+    ) -> int:
+        total = Path(local_path).stat().st_size
+        sent = 0
+        async with httpx.AsyncClient(
+            verify=False, timeout=self._helper_timeout(), transport=self._transport
+        ) as client:
+            with Path(local_path).open("rb") as fh:
+                while True:
+                    if stop_event and stop_event.is_set():
+                        raise InterruptedError("Chunked zip upload stopped by user.")
+                    chunk = fh.read(chunk_size)
+                    if not chunk and sent > 0:
+                        break
+                    offset = sent
+                    last_exc: Optional[Exception] = None
+                    uploaded_chunk = False
+                    for url, extra_hdrs in self._candidates():
+                        headers = {
+                            "X-HS-Token": self.token,
+                            "Content-Type": "application/octet-stream",
+                            **extra_hdrs,
+                        }
+                        req_kwargs: dict = {
+                            "params": {
+                                "action": "zip_upload_chunk",
+                                "zip_name": zip_name,
+                                "offset": str(offset),
+                            },
+                            "headers": headers,
+                            "content": chunk,
+                        }
+                        if url.startswith("https://") and "Host" in extra_hdrs:
+                            req_kwargs["extensions"] = {"sni_hostname": self.domain}
+                        try:
+                            resp = await client.post(url, **req_kwargs)
+                            if resp.status_code == 200 and resp.json().get("ok"):
+                                self._base_url = url
+                                self._base_headers = extra_hdrs
+                                uploaded_chunk = True
+                                break
+                            last_exc = RuntimeError(
+                                f"Helper zip_upload_chunk returned HTTP {resp.status_code}: {resp.text[:200]}"
+                            )
+                        except Exception as exc:
+                            last_exc = exc
+                    if not uploaded_chunk:
+                        raise RuntimeError(
+                            f"Could not upload zip chunk to PHP helper on {self.domain}: {self._format_last_exc(last_exc)}"
+                        )
+                    sent += len(chunk)
+                    if progress_cb:
+                        progress_cb(sent, total)
+                    if total == 0:
+                        break
+        return sent
 
     async def dump_db(self, db: str, user: str, password: str, host: str = "localhost") -> bytes:
         resp = await self._request(

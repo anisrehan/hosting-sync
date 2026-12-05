@@ -1,5 +1,6 @@
 """cPanel / WHM panel adapter (WHM API 1 + UAPI + optional SSH)."""
 import asyncio
+import posixpath
 import re
 import secrets
 from typing import Any, Optional
@@ -24,6 +25,20 @@ from hostingsync.transport.ssh import probe_ssh
 
 def _priv_true(val: Any) -> bool:
     return val in (1, "1", True, "true", "yes")
+
+
+def _normalize_homedir(docroot: str) -> str:
+    raw = (docroot or "").strip()
+    return re.sub(r"^/home[^/]*/[^/]+/?", "", raw).lstrip("/") or "public_html"
+
+
+def _resolve_webroot_target(docroot: str, rel_path: str) -> tuple[str, str]:
+    base_dir = _normalize_homedir(docroot)
+    clean_rel = rel_path.lstrip("/")
+    sub_dir = posixpath.dirname(clean_rel)
+    fname = posixpath.basename(clean_rel)
+    target_dir = posixpath.join(base_dir, sub_dir) if sub_dir else base_dir
+    return target_dir, fname
 
 
 def _parse_disk_mb(raw: Any) -> Optional[float]:
@@ -127,6 +142,7 @@ class CPanelAdapter:
         module: str,
         func: str,
         params: Optional[dict[str, Any]] = None,
+        method: str = "GET",
     ) -> Any:
         query = {
             "api.version": "1",
@@ -136,7 +152,10 @@ class CPanelAdapter:
             "cpanel_jsonapi_func": func,
             **(params or {}),
         }
-        resp = await client.get(f"{base_url}/cpanel", params=query, headers=headers)
+        if method.upper() == "POST":
+            resp = await client.post(f"{base_url}/cpanel", data=query, headers=headers)
+        else:
+            resp = await client.get(f"{base_url}/cpanel", params=query, headers=headers)
         resp.raise_for_status()
         body = resp.json()
         result = body.get("result")
@@ -645,8 +664,7 @@ class CPanelAdapter:
     ) -> FtpCredentials:
         suffix = f"hs{secrets.token_hex(4)}"
         pwd = secrets.token_urlsafe(18)
-        raw_docroot = (docroot or "").strip()
-        homedir = re.sub(r"^/home[^/]*/[^/]+/?", "", raw_docroot).lstrip("/") or "public_html"
+        homedir = _normalize_homedir(docroot)
         async with self._client() as client:
             base_url, headers, _ = await self._authenticate(client)
             target_domain = domain
@@ -690,6 +708,67 @@ class CPanelAdapter:
                     client, base_url, headers, account_id,
                     "Ftp", "delete_ftp",
                     {"user": user_part, "domain": dom_part, "destroy": "0"},
+                )
+            except Exception:
+                pass
+
+    async def write_webroot_file(
+        self, account_id: str, rel_path: str, content: str, docroot: str = ""
+    ) -> None:
+        target_dir, fname = _resolve_webroot_target(docroot, rel_path)
+        async with self._client() as client:
+            base_url, headers, _ = await self._authenticate(client)
+            await self._uapi_call(
+                client,
+                base_url,
+                headers,
+                account_id,
+                "Fileman",
+                "save_file_content",
+                {
+                    "dir": target_dir,
+                    "file": fname,
+                    "content": content,
+                    "from_charset": "UTF-8",
+                    "to_charset": "UTF-8",
+                },
+                method="POST",
+            )
+
+    async def read_webroot_file(
+        self, account_id: str, rel_path: str, docroot: str = ""
+    ) -> str:
+        target_dir, fname = _resolve_webroot_target(docroot, rel_path)
+        async with self._client() as client:
+            base_url, headers, _ = await self._authenticate(client)
+            res = await self._uapi_call(
+                client,
+                base_url,
+                headers,
+                account_id,
+                "Fileman",
+                "get_file_content",
+                {"dir": target_dir, "file": fname},
+                method="POST",
+            )
+            return str((res or {}).get("content") or "")
+
+    async def delete_webroot_file(
+        self, account_id: str, rel_path: str, docroot: str = ""
+    ) -> None:
+        target_dir, fname = _resolve_webroot_target(docroot, rel_path)
+        async with self._client() as client:
+            base_url, headers, _ = await self._authenticate(client)
+            try:
+                await self._uapi_call(
+                    client,
+                    base_url,
+                    headers,
+                    account_id,
+                    "Fileman",
+                    "trash",
+                    {"path": posixpath.join(target_dir, fname)},
+                    method="POST",
                 )
             except Exception:
                 pass

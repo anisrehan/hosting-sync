@@ -367,3 +367,194 @@ async def test_state_store_recover_interrupted_jobs(tmp_path):
     steps = {s.step_name: s for s in store.get_steps(job_id)}
     assert steps["transfer_files"].status == "stopped"
     assert "server restart" in steps["transfer_files"].message.lower()
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_direct_zip_pull_and_uapi_target(tmp_path):
+    from pathlib import Path
+
+    MockMigrationAdapter.calls = []
+    target_webroot: dict[str, str] = {}
+    events_seen: list[str] = []
+
+    class UapiTargetAdapter(MockMigrationAdapter):
+        async def create_temp_ftp(self, account_id, domain="", docroot=""):
+            if self.auth.panel_type == "cpanel":
+                raise AssertionError("create_temp_ftp should not be called on UAPI-capable cPanel target")
+            return await super().create_temp_ftp(account_id, domain=domain, docroot=docroot)
+
+        async def write_webroot_file(self, account_id, rel_path, content, docroot=""):
+            target_webroot[rel_path] = content
+
+        async def read_webroot_file(self, account_id, rel_path, docroot=""):
+            return target_webroot[rel_path]
+
+        async def delete_webroot_file(self, account_id, rel_path, docroot=""):
+            target_webroot.pop(rel_path, None)
+
+    def _adapter_factory(auth):
+        return UapiTargetAdapter(auth) if auth.panel_type == "cpanel" else MockMigrationAdapter(auth)
+
+    class DirectZipHelper(MockPhpHelper):
+        def __init__(self, ftp_creds, domain, server_ip=""):
+            super().__init__(ftp_creds, domain, server_ip=server_ip)
+            self.token = "tok_" + server_ip
+            self.filename = "_hs_direct.php"
+
+        def render_script(self):
+            return "<?php // helper"
+
+        def mark_deployed(self):
+            events_seen.append(f"mark_deployed:{self.domain}")
+
+        async def ping(self):
+            return {"ok": True, "has_zip": True}
+
+        async def create_zip(self):
+            return {
+                "files": 1,
+                "bytes": 100,
+                "zip_size": 50,
+                "zip_name": "_hs_b.zip",
+                "manifest": {"wp-config.php": {"size": 100, "sha256": "aaa"}},
+                "configs": {
+                    "wp-config.php": "define('DB_NAME', 'wp_arp');\ndefine('DB_USER', 'wp_u1');\ndefine('DB_PASSWORD', 'RecoveredPw!');"
+                },
+            }
+
+        def get_download_targets(self):
+            return [(f"https://{self.domain}/{self.filename}?action=zip_download", self.token, "")]
+
+        async def pull_zip(self, src_url, src_token, zip_name, host_header=""):
+            events_seen.append(f"pull_zip:{zip_name}")
+            return {"ok": True, "bytes": 50}
+
+        async def download_zip(self, dest_path, progress_cb=None, stop_event=None):
+            raise AssertionError("download_zip should be skipped when pull_zip succeeds")
+
+        async def upload_zip_chunked(self, zip_name, local_path, progress_cb=None, stop_event=None):
+            raise AssertionError("upload_zip_chunked should be skipped when pull_zip succeeds")
+
+        async def extract_zip(self, zip_name):
+            target_webroot["wp-config.php"] = "define('DB_NAME', 'wp_arp');\ndefine('DB_USER', 'wp_u1');\ndefine('DB_PASSWORD', 'RecoveredPw!');"
+            return {"files": 1, "manifest": {"wp-config.php": {"size": 100, "sha256": "aaa"}}}
+
+    store = StateStore(db_path=tmp_path / "orch_uapi_pull.db")
+    src_id = store.create_server("Plesk", ServerAuth(panel_type="plesk", host="s7.example.com", port=8443, username="webcare", password="pw"))
+    dst_id = store.create_server("cPanel", ServerAuth(panel_type="cpanel", host="s75.example.com", port=2087, username="webcare", password="pw"))
+
+    orch = MigrationOrchestrator(
+        store=store,
+        adapter_factory=_adapter_factory,
+        php_helper_factory=DirectZipHelper,
+        imap_sync_fn=_fake_imap_sync,
+        imap_verify_fn=_fake_imap_verify,
+    )
+
+    job_id = await orch.build_plan(src_id, dst_id, "arp.pk", "arp", "arp.pk", "Basic", "auto_generate")
+    orch.start_job(job_id)
+    await orch._tasks[job_id]
+
+    done_job = store.get_migration_job(job_id)
+    assert done_job.status == "ready_for_cutover"
+    assert any(e.startswith("pull_zip:") for e in events_seen)
+    assert "mark_deployed:arp.pk" in events_seen
+    assert "arp_wp_arp" in target_webroot["wp-config.php"]
+    assert "arp_wp_u1" in target_webroot["wp-config.php"]
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_chunked_https_upload_when_pull_fails(tmp_path):
+    from pathlib import Path
+
+    MockMigrationAdapter.calls = []
+    target_webroot: dict[str, str] = {}
+    events_seen: list[str] = []
+
+    class UapiTargetAdapter(MockMigrationAdapter):
+        async def create_temp_ftp(self, account_id, domain="", docroot=""):
+            if self.auth.panel_type == "cpanel":
+                raise AssertionError("create_temp_ftp should not be called on UAPI-capable cPanel target")
+            return await super().create_temp_ftp(account_id, domain=domain, docroot=docroot)
+
+        async def write_webroot_file(self, account_id, rel_path, content, docroot=""):
+            target_webroot[rel_path] = content
+
+        async def read_webroot_file(self, account_id, rel_path, docroot=""):
+            return target_webroot[rel_path]
+
+        async def delete_webroot_file(self, account_id, rel_path, docroot=""):
+            target_webroot.pop(rel_path, None)
+
+    def _adapter_factory(auth):
+        return UapiTargetAdapter(auth) if auth.panel_type == "cpanel" else MockMigrationAdapter(auth)
+
+    class ChunkFallbackHelper(MockPhpHelper):
+        def __init__(self, ftp_creds, domain, server_ip=""):
+            super().__init__(ftp_creds, domain, server_ip=server_ip)
+            self.token = "tok_" + server_ip
+            self.filename = "_hs_chunk.php"
+
+        def render_script(self):
+            return "<?php // helper"
+
+        def mark_deployed(self):
+            pass
+
+        async def ping(self):
+            return {"ok": True, "has_zip": True}
+
+        async def create_zip(self):
+            return {
+                "files": 1,
+                "bytes": 100,
+                "zip_size": 50,
+                "zip_name": "_hs_b.zip",
+                "manifest": {"wp-config.php": {"size": 100, "sha256": "aaa"}},
+                "configs": {
+                    "wp-config.php": "define('DB_NAME', 'wp_arp');\ndefine('DB_USER', 'wp_u1');\ndefine('DB_PASSWORD', 'RecoveredPw!');"
+                },
+            }
+
+        def get_download_targets(self):
+            return [(f"https://{self.domain}/{self.filename}?action=zip_download", self.token, "")]
+
+        async def pull_zip(self, src_url, src_token, zip_name, host_header=""):
+            raise RuntimeError("curl outbound blocked")
+
+        async def download_zip(self, dest_path, progress_cb=None, stop_event=None):
+            Path(dest_path).write_bytes(b"PK\x03\x04zipbytes")
+            events_seen.append("download_zip")
+            return 12
+
+        async def upload_zip_chunked(self, zip_name, local_path, progress_cb=None, stop_event=None):
+            events_seen.append(f"upload_zip_chunked:{zip_name}")
+            if progress_cb:
+                progress_cb(12, 12)
+            return Path(local_path).stat().st_size
+
+        async def extract_zip(self, zip_name):
+            target_webroot["wp-config.php"] = "define('DB_NAME', 'wp_arp');\ndefine('DB_USER', 'wp_u1');\ndefine('DB_PASSWORD', 'RecoveredPw!');"
+            return {"files": 1, "manifest": {"wp-config.php": {"size": 100, "sha256": "aaa"}}}
+
+    store = StateStore(db_path=tmp_path / "orch_chunk_fallback.db")
+    src_id = store.create_server("Plesk", ServerAuth(panel_type="plesk", host="s7.example.com", port=8443, username="webcare", password="pw"))
+    dst_id = store.create_server("cPanel", ServerAuth(panel_type="cpanel", host="s75.example.com", port=2087, username="webcare", password="pw"))
+
+    orch = MigrationOrchestrator(
+        store=store,
+        adapter_factory=_adapter_factory,
+        php_helper_factory=ChunkFallbackHelper,
+        imap_sync_fn=_fake_imap_sync,
+        imap_verify_fn=_fake_imap_verify,
+    )
+
+    job_id = await orch.build_plan(src_id, dst_id, "arp.pk", "arp", "arp.pk", "Basic", "auto_generate")
+    orch.start_job(job_id)
+    await orch._tasks[job_id]
+
+    done_job = store.get_migration_job(job_id)
+    assert done_job.status == "ready_for_cutover"
+    assert "download_zip" in events_seen
+    assert any(e.startswith("upload_zip_chunked:") for e in events_seen)
+    assert "arp_wp_arp" in target_webroot["wp-config.php"]
