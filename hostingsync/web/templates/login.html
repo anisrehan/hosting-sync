@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Sign In — hosting-sync{% endblock %}
+{% block main_class %}auth-shell{% endblock %}
+
+{% block content %}
+<div class="card">
+  <h1>hosting-sync</h1>
+  <p class="subtitle">Sign in to manage servers and cross-panel migrations.</p>
+
+  {% if error %}
+  <div class="alert alert-error" role="alert">{{ error }}</div>
+  {% endif %}
+
+  <form method="post" action="/login">
+    <div class="field">
+      <label for="login-user">Username</label>
+      <input id="login-user" name="username" type="text" required autocomplete="username" autofocus>
+    </div>
+
+    <div class="field">
+      <label for="login-pass">Password</label>
+      <input id="login-pass" name="password" type="password" required autocomplete="current-password">
+    </div>
+
+    <button type="submit" class="btn btn-primary" style="width: 100%;">Sign In</button>
+  </form>
+</div>
+{% endblock %}

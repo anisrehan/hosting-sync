@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=69.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hosting-sync"
+version = "0.1.0"
+description = "Open-source web-based cross-panel hosting migration tool (cPanel/WHM <-> Plesk) with hybrid API + optional SSH support"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "jinja2>=3.1.4",
+    "python-multipart>=0.0.12",
+    "httpx>=0.27.0",
+    "asyncssh>=2.17.0",
+    "cryptography>=43.0.0",
+    "dnspython>=2.6.1",
+    "pydantic>=2.9.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[project.scripts]
+hosting-sync = "hostingsync.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["hostingsync*"]
+
+[tool.setuptools.package-data]
+hostingsync = ["web/templates/*.html", "web/static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"

@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block title %}Dashboard — hosting-sync{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>Migration Dashboard</h1>
+    <p class="subtitle">Hybrid cPanel/WHM ⇄ Plesk migration workspace (Phase 0 &amp; 1: Probe &amp; Inventory)</p>
+  </div>
+  <div class="actions-row">
+    <a href="/servers" class="btn btn-primary">Manage Servers</a>
+    <a href="/settings" class="btn">Policy Settings</a>
+  </div>
+</div>
+
+<div class="grid" style="margin-bottom: 1.25rem;">
+  <div class="card">
+    <h3>Connected Servers ({{ servers | length }})</h3>
+    {% if not servers %}
+      <p class="subtitle">No server profiles configured yet.</p>
+      <p style="margin-bottom: 0;"><a href="/servers" class="btn btn-primary btn-sm">Add your first server</a></p>
+    {% else %}
+      <ul style="padding-left: 1.2rem; margin: 0.4rem 0;">
+        {% for srv in servers %}
+        <li style="margin-bottom: 0.45rem;">
+          <strong>{{ srv.name }}</strong>
+          <span class="badge badge-neutral">{{ srv.auth.panel_type | upper }}</span>
+          {% if srv.last_capabilities %}
+            <span class="badge badge-{{ srv.last_capabilities.tier }}">
+              {{ "Hybrid SSH" if srv.last_capabilities.tier == "hybrid_ssh" else ("API-Only" if srv.last_capabilities.tier == "api_only" else "Unavailable") }}
+            </span>
+          {% else %}
+            <span class="badge badge-neutral">Not Probed</span>
+          {% endif %}
+          — <a href="/servers/{{ srv.id }}/accounts">Browse accounts</a>
+        </li>
+        {% endfor %}
+      </ul>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <h3>Password Fallback Policy</h3>
+    <p class="subtitle">Active rule when a DB or mailbox password cannot be cloned automatically:</p>
+    <p>
+      {% if policy == "auto_generate" %}
+        <span class="badge badge-warn">Auto-Generate &amp; Report</span>
+      {% else %}
+        <span class="badge badge-api_only">Pause &amp; Ask User</span>
+      {% endif %}
+    </p>
+    <a href="/settings" class="btn btn-sm">Change Policy</a>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Migration Pipeline Status</h2>
+  <div class="cap-list">
+    <div class="cap-item"><strong>Phase 0–1 (Active):</strong> Capability probe, encrypted server profiles, live account/DB/mail/DNS inspection</div>
+    <div class="cap-item"><strong>Phase 2 (Next):</strong> Dry-run plan review + target account, domain, DB &amp; user creation</div>
+    <div class="cap-item"><strong>Phase 3–4:</strong> Hybrid file transfer (FTPS / Fileman / SSH) &amp; DB dump/import</div>
+    <div class="cap-item"><strong>Phase 5–6:</strong> Mailbox provisioning, IMAP/Maildir sync, verification report &amp; DNS cutover</div>
+  </div>
+</div>
+{% endblock %}

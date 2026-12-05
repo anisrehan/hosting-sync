@@ -1,0 +1,193 @@
+{% extends "base.html" %}
+{% block title %}{{ identifier }} on {{ server.name }} — hosting-sync{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>Account Inspector: {{ identifier }}</h1>
+    <p class="subtitle">{{ server.name }} ({{ server.auth.panel_type | upper }} · {{ server.auth.host }})</p>
+  </div>
+  <div class="actions-row">
+    <a href="/servers/{{ server.id }}/accounts" class="btn">← All Accounts</a>
+  </div>
+</div>
+
+{% if error %}
+<div class="alert alert-error" role="alert">Failed to inspect account: {{ error }}</div>
+{% elif detail %}
+<div data-tabs>
+  <div role="tablist" aria-label="Account sections">
+    <button type="button" role="tab" id="tab-overview" aria-selected="true">Overview &amp; Domains ({{ detail.domains | length }})</button>
+    <button type="button" role="tab" id="tab-databases" aria-selected="false">Databases ({{ detail.databases | length }})</button>
+    <button type="button" role="tab" id="tab-mail" aria-selected="false">Mailboxes ({{ detail.mailboxes | length }})</button>
+    <button type="button" role="tab" id="tab-dns" aria-selected="false">DNS ({{ detail.dns_records | length }})</button>
+    <button type="button" role="tab" id="tab-notes" aria-selected="false">Notes ({{ detail.notes | length }})</button>
+  </div>
+
+  <div role="tabpanel" aria-labelledby="tab-overview" tabindex="0">
+    <div class="panel-body">
+      <div class="cap-list" style="margin-bottom:1rem;">
+        <div class="cap-item"><strong>Username:</strong> <span class="mono">{{ detail.summary.username }}</span></div>
+        <div class="cap-item"><strong>Primary Domain:</strong> {{ detail.summary.primary_domain }}</div>
+        <div class="cap-item"><strong>IP:</strong> <span class="mono">{{ detail.summary.ip or "—" }}</span></div>
+        <div class="cap-item"><strong>Plan:</strong> {{ detail.summary.plan or "—" }}</div>
+      </div>
+
+      <div tabindex="0" role="region" aria-labelledby="dom-cap" class="table-wrapper">
+        <table>
+          <caption id="dom-cap">Domains &amp; Document Roots</caption>
+          <thead>
+            <tr>
+              <th scope="col">Domain</th>
+              <th scope="col">Role</th>
+              <th scope="col">Document Root</th>
+              <th scope="col">PHP Version</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for dom in detail.domains %}
+            <tr>
+              <td><strong>{{ dom.name }}</strong></td>
+              <td><span class="badge badge-neutral">{{ dom.role }}</span></td>
+              <td class="mono">{{ dom.docroot or "—" }}</td>
+              <td>{{ dom.php_version or "—" }}</td>
+            </tr>
+            {% else %}
+            <tr><td colspan="4">No domains returned.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div role="tabpanel" aria-labelledby="tab-databases" hidden="until-found">
+    <div class="panel-body">
+      <div tabindex="0" role="region" aria-labelledby="db-cap" class="table-wrapper">
+        <table>
+          <caption id="db-cap">Databases &amp; Attached Users</caption>
+          <thead>
+            <tr>
+              <th scope="col">Database</th>
+              <th scope="col">Size</th>
+              <th scope="col">Users &amp; Privileges</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for db in detail.databases %}
+            <tr>
+              <td class="mono"><strong>{{ db.name }}</strong></td>
+              <td>{{ db.size_bytes if db.size_bytes is not none else "—" }}</td>
+              <td>
+                {% if not db.users %}
+                  —
+                {% else %}
+                  {% for u in db.users %}
+                    <div><span class="mono">{{ u.username }}</span> ({{ u.privileges | join(", ") if u.privileges else "assigned" }})</div>
+                  {% endfor %}
+                {% endif %}
+              </td>
+            </tr>
+            {% else %}
+            <tr><td colspan="3">No databases discovered.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div role="tabpanel" aria-labelledby="tab-mail" hidden="until-found">
+    <div class="panel-body">
+      <div tabindex="0" role="region" aria-labelledby="mail-cap" class="table-wrapper" style="margin-bottom:1rem;">
+        <table>
+          <caption id="mail-cap">Mailboxes</caption>
+          <thead>
+            <tr>
+              <th scope="col">Email Address</th>
+              <th scope="col">Quota (MB)</th>
+              <th scope="col">Used (Bytes)</th>
+              <th scope="col">Password Hash Readable</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for mb in detail.mailboxes %}
+            <tr>
+              <td class="mono"><strong>{{ mb.email }}</strong></td>
+              <td>{{ mb.quota_mb if mb.quota_mb is not none else "Unlimited" }}</td>
+              <td>{{ mb.used_bytes if mb.used_bytes is not none else "—" }}</td>
+              <td>{{ "Yes" if mb.has_password_hash else "No (needs SSH or fallback)" }}</td>
+            </tr>
+            {% else %}
+            <tr><td colspan="4">No mailboxes discovered.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+
+      {% if detail.forwarders %}
+      <div tabindex="0" role="region" aria-labelledby="fwd-cap" class="table-wrapper">
+        <table>
+          <caption id="fwd-cap">Forwarders</caption>
+          <thead>
+            <tr><th scope="col">From</th><th scope="col">To</th></tr>
+          </thead>
+          <tbody>
+            {% for fw in detail.forwarders %}
+            <tr><td class="mono">{{ fw.source }}</td><td class="mono">{{ fw.destination }}</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% endif %}
+    </div>
+  </div>
+
+  <div role="tabpanel" aria-labelledby="tab-dns" hidden="until-found">
+    <div class="panel-body">
+      <div tabindex="0" role="region" aria-labelledby="dns-cap" class="table-wrapper">
+        <table>
+          <caption id="dns-cap">DNS Zone Records</caption>
+          <thead>
+            <tr>
+              <th scope="col">Name</th>
+              <th scope="col">Type</th>
+              <th scope="col">TTL</th>
+              <th scope="col">Priority</th>
+              <th scope="col">Value</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for rec in detail.dns_records %}
+            <tr>
+              <td class="mono">{{ rec.name }}</td>
+              <td><span class="badge badge-neutral">{{ rec.rtype }}</span></td>
+              <td>{{ rec.ttl }}</td>
+              <td>{{ rec.priority if rec.priority is not none else "—" }}</td>
+              <td class="mono">{{ rec.value }}</td>
+            </tr>
+            {% else %}
+            <tr><td colspan="5">No DNS records returned.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div role="tabpanel" aria-labelledby="tab-notes" hidden="until-found">
+    <div class="panel-body">
+      {% if not detail.notes %}
+      <p>No warnings or permission limitations reported during discovery.</p>
+      {% else %}
+      <ul>
+        {% for note in detail.notes %}
+        <li>{{ note }}</li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </div>
+  </div>
+</div>
+{% endif %}
+{% endblock %}

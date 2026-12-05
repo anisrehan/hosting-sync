@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}Initial Setup — hosting-sync{% endblock %}
+{% block main_class %}auth-shell{% endblock %}
+
+{% block content %}
+<div class="card">
+  <h1>Create Admin Account</h1>
+  <p class="subtitle">Set up local web UI access for hosting-sync. Server credentials are stored encrypted at rest.</p>
+
+  {% if error %}
+  <div class="alert alert-error" role="alert">{{ error }}</div>
+  {% endif %}
+
+  <form method="post" action="/setup">
+    <div class="field">
+      <label for="setup-user">Admin Username</label>
+      <span id="setup-user-hint" class="hint">At least 2 characters</span>
+      <input id="setup-user" name="username" type="text" required minlength="2" autocomplete="username" aria-describedby="setup-user-hint" autofocus>
+      <div class="error-msg">Enter a username with at least 2 characters.</div>
+    </div>
+
+    <div class="field">
+      <label for="setup-pass">Password</label>
+      <span id="setup-pass-hint" class="hint">Minimum 8 characters</span>
+      <input id="setup-pass" name="password" type="password" required minlength="8" autocomplete="new-password" aria-describedby="setup-pass-hint">
+      <div class="error-msg">Password must be at least 8 characters.</div>
+    </div>
+
+    <div class="field">
+      <label for="setup-confirm">Confirm Password</label>
+      <input id="setup-confirm" name="confirm_password" type="password" required minlength="8" autocomplete="new-password">
+      <div class="error-msg">Repeat the password above.</div>
+    </div>
+
+    <button type="submit" class="btn btn-primary" style="width: 100%;">Create Admin &amp; Continue</button>
+  </form>
+</div>
+{% endblock %}

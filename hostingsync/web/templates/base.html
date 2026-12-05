@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}hosting-sync{% endblock %}</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  {% if current_user %}
+  <header class="topbar">
+    <div class="brand">
+      <span>hosting-sync</span>
+      <span class="brand-badge">v{{ version }}</span>
+    </div>
+    <nav class="nav-links" aria-label="Main navigation">
+      <a href="/" {% if active_nav == "dashboard" %}aria-current="page"{% endif %}>Dashboard</a>
+      <a href="/servers" {% if active_nav == "servers" %}aria-current="page"{% endif %}>Servers</a>
+      <a href="/settings" {% if active_nav == "settings" %}aria-current="page"{% endif %}>Settings</a>
+    </nav>
+    <div class="nav-user">
+      <span>Signed in as <strong>{{ current_user }}</strong></span>
+      <form method="post" action="/logout">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn btn-sm btn-ghost">Sign out</button>
+      </form>
+    </div>
+  </header>
+  {% endif %}
+
+  <main class="{% block main_class %}container{% endblock %}">
+    {% block content %}{% endblock %}
+  </main>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

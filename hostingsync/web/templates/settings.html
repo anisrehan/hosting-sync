@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% block title %}Settings — hosting-sync{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>Settings</h1>
+    <p class="subtitle">Global migration defaults and local admin credentials.</p>
+  </div>
+</div>
+
+{% if notice %}
+<div class="alert alert-success" role="status">{{ notice }}</div>
+{% endif %}
+{% if error %}
+<div class="alert alert-error" role="alert">{{ error }}</div>
+{% endif %}
+
+<form method="post" action="/settings" class="card" style="max-width: 680px;">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+  <h2>Password Fallback Policy</h2>
+  <p class="subtitle">Applied when a database or mailbox password cannot be cloned from the source server (e.g. API-only mode without SSH and not found in site config).</p>
+
+  <div class="field" style="margin-top:0.75rem;">
+    <label for="policy-select">Default Behavior</label>
+    <select id="policy-select" name="password_fallback_policy">
+      <option value="pause_and_ask" {% if policy == "pause_and_ask" %}selected{% endif %}>
+        Pause and ask user (safe default — prevents breaking existing users)
+      </option>
+      <option value="auto_generate" {% if policy == "auto_generate" %}selected{% endif %}>
+        Auto-generate strong passwords &amp; show in final report (best for single-owner migrations)
+      </option>
+    </select>
+  </div>
+
+  <hr style="border:0; border-top:1px solid var(--border); margin:1.25rem 0;">
+
+  <h2>Change Admin Password (Optional)</h2>
+  <div class="field">
+    <label for="cur-pw">Current Password</label>
+    <input id="cur-pw" name="current_password" type="password" autocomplete="current-password">
+  </div>
+  <div class="form-grid">
+    <div class="field">
+      <label for="new-pw">New Password</label>
+      <span class="hint">Minimum 8 characters</span>
+      <input id="new-pw" name="new_password" type="password" minlength="8" autocomplete="new-password">
+    </div>
+    <div class="field">
+      <label for="conf-pw">Confirm New Password</label>
+      <input id="conf-pw" name="confirm_password" type="password" minlength="8" autocomplete="new-password">
+    </div>
+  </div>
+
+  <button type="submit" class="btn btn-primary">Save Settings</button>
+</form>
+{% endblock %}

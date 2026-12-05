@@ -1,0 +1,234 @@
+{% extends "base.html" %}
+{% block title %}Server Profiles — hosting-sync{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>Server Profiles</h1>
+    <p class="subtitle">Configure WHM/cPanel or Plesk servers using Panel Login, API Token, and optional SSH.</p>
+  </div>
+  <button type="button" id="add-server-btn" class="btn btn-primary">+ Add Server</button>
+</div>
+
+{% if notice %}
+<div class="alert alert-success" role="status">{{ notice }}</div>
+{% endif %}
+{% if error %}
+<div class="alert alert-error" role="alert">{{ error }}</div>
+{% endif %}
+
+{% if not servers %}
+<div class="card">
+  <p>No server profiles saved yet. Click <strong>+ Add Server</strong> to connect a source or destination server.</p>
+</div>
+{% else %}
+<div class="grid">
+  {% for srv in servers %}
+  {% set edit_data = {
+    "id": srv.id,
+    "name": srv.name,
+    "panel_type": srv.auth.panel_type,
+    "host": srv.auth.host,
+    "port": srv.auth.port,
+    "verify_ssl": srv.auth.verify_ssl,
+    "auth_method": srv.auth.auth_method,
+    "username": srv.auth.username,
+    "ssh": {
+      "enabled": srv.auth.ssh.enabled,
+      "host": srv.auth.ssh.host,
+      "port": srv.auth.ssh.port,
+      "username": srv.auth.ssh.username,
+      "auth_type": srv.auth.ssh.auth_type
+    }
+  } %}
+  <article class="card" id="server-card-{{ srv.id }}">
+    <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:0.75rem;">
+      <div>
+        <h2 style="margin-bottom:0.2rem;">{{ srv.name }}</h2>
+        <div class="subtitle mono">{{ srv.auth.panel_type | upper }} · {{ srv.auth.host }}:{{ srv.auth.port }}</div>
+      </div>
+      {% if srv.last_capabilities %}
+      <span class="badge badge-{{ srv.last_capabilities.tier }}" data-tier-badge>
+        {{ "Hybrid (API + SSH)" if srv.last_capabilities.tier == "hybrid_ssh" else ("API-Only" if srv.last_capabilities.tier == "api_only" else "Unavailable") }}
+      </span>
+      {% else %}
+      <span class="badge badge-neutral" data-tier-badge>Not Probed</span>
+      {% endif %}
+    </div>
+
+    <p class="subtitle" style="margin:0.65rem 0;">
+      Auth: <strong>{{ "API Token" if srv.auth.auth_method == "token" else "Panel Login" }}</strong>
+      {% if srv.auth.username %}({{ srv.auth.username }}){% endif %}
+      · SSH: <strong>{{ "Enabled" if srv.auth.ssh.enabled else "Disabled" }}</strong>
+    </p>
+
+    <div id="probe-result-{{ srv.id }}">
+      {% if srv.last_capabilities %}
+      {% if srv.last_capabilities.error %}
+      <div class="alert alert-error">{{ srv.last_capabilities.error }}</div>
+      {% endif %}
+      <div class="cap-list">
+        <div class="cap-item"><strong>Auth:</strong> {{ srv.last_capabilities.auth_resolved_as or "—" }} ({{ srv.last_capabilities.privilege_level }})</div>
+        <div class="cap-item"><strong>Version:</strong> {{ srv.last_capabilities.panel_version or "—" }}</div>
+        <div class="cap-item"><strong>Accounts:</strong> list={{ srv.last_capabilities.can_list_accounts }}, create={{ srv.last_capabilities.can_create_accounts }}</div>
+        <div class="cap-item"><strong>SSH:</strong> {{ "Connected" if srv.last_capabilities.ssh_reachable else "Off / Unreachable" }}</div>
+      </div>
+      {% if srv.last_capabilities.warnings %}
+      <ul class="hint">
+        {% for w in srv.last_capabilities.warnings %}
+        <li>{{ w }}</li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+      {% endif %}
+    </div>
+
+    <div class="actions-row" style="margin-top:0.9rem;">
+      <button type="button" class="btn btn-sm btn-primary" data-probe-server="{{ srv.id }}" data-csrf="{{ csrf_token }}">Test &amp; Probe</button>
+      <a href="/servers/{{ srv.id }}/accounts" class="btn btn-sm">Browse Accounts</a>
+      <button type="button" class="btn btn-sm" data-edit-server='{{ edit_data | tojson }}'>Edit</button>
+      <button type="button" class="btn btn-sm btn-danger" data-delete-server="{{ srv.id }}" data-server-name="{{ srv.name }}">Delete</button>
+    </div>
+  </article>
+  {% endfor %}
+</div>
+{% endif %}
+
+<!-- Add / Edit Server Dialog (native modal: no role="dialog" or aria-modal) -->
+<dialog id="server-dialog" closedby="any" aria-labelledby="server-dialog-title">
+  <div class="dialog-header">
+    <h1 id="server-dialog-title">Add Server Profile</h1>
+    <button type="button" class="btn btn-sm" command="close" commandfor="server-dialog" aria-label="Close">✕</button>
+  </div>
+  <form id="server-form" method="post" action="/servers">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="dialog-body">
+      <div class="form-grid">
+        <div class="field">
+          <label for="srv-name">Profile Name</label>
+          <span class="hint">Friendly label, e.g. Source Plesk</span>
+          <input id="srv-name" name="name" type="text" required autofocus>
+        </div>
+        <div class="field">
+          <label for="srv-panel-type">Control Panel</label>
+          <span class="hint">Select panel software</span>
+          <select id="srv-panel-type" name="panel_type">
+            <option value="cpanel">cPanel / WHM</option>
+            <option value="plesk">Plesk</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="form-grid">
+        <div class="field">
+          <label for="srv-host">Hostname or IP</label>
+          <input id="srv-host" name="host" type="text" required placeholder="server.example.com">
+        </div>
+        <div class="field">
+          <label for="srv-port">Panel Port</label>
+          <input id="srv-port" name="port" type="number" min="1" max="65535" value="2087" required>
+        </div>
+      </div>
+
+      <label class="checkbox-row">
+        <input id="srv-verify-ssl" name="verify_ssl" type="checkbox" value="1">
+        Verify TLS/SSL certificate (uncheck for self-signed panel certs)
+      </label>
+
+      <fieldset>
+        <legend>Panel Authentication</legend>
+        <div class="field">
+          <label for="srv-auth-method">Auth Method</label>
+          <select id="srv-auth-method" name="auth_method">
+            <option value="login">Panel Username &amp; Password (auto-resolves API session)</option>
+            <option value="token">API Token / Key</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="srv-username">Panel Username</label>
+          <span class="hint">Required for WHM (login or token) and Plesk Basic Auth</span>
+          <input id="srv-username" name="username" type="text" placeholder="root or admin">
+        </div>
+
+        <div id="auth-login-fields" class="field">
+          <label for="srv-password">Panel Password</label>
+          <input id="srv-password" name="password" type="password" autocomplete="new-password">
+        </div>
+
+        <div id="auth-token-fields" class="field" hidden>
+          <label for="srv-api-token">API Token / Key</label>
+          <input id="srv-api-token" name="api_token" type="password" autocomplete="off">
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>Optional SSH (Unlocks Hybrid Tier)</legend>
+        <label class="checkbox-row">
+          <input id="srv-ssh-enabled" name="ssh_enabled" type="checkbox" value="1">
+          Enable SSH access for faster file/DB transfer and exact password hash cloning
+        </label>
+
+        <div id="ssh-fields" hidden>
+          <div class="form-grid">
+            <div class="field">
+              <label for="srv-ssh-host">SSH Host (optional)</label>
+              <span class="hint">Defaults to panel host if blank</span>
+              <input id="srv-ssh-host" name="ssh_host" type="text">
+            </div>
+            <div class="field">
+              <label for="srv-ssh-port">SSH Port</label>
+              <input id="srv-ssh-port" name="ssh_port" type="number" min="1" max="65535" value="22">
+            </div>
+          </div>
+
+          <div class="form-grid">
+            <div class="field">
+              <label for="srv-ssh-username">SSH Username</label>
+              <input id="srv-ssh-username" name="ssh_username" type="text" value="root">
+            </div>
+            <div class="field">
+              <label for="srv-ssh-auth-type">SSH Auth Type</label>
+              <select id="srv-ssh-auth-type" name="ssh_auth_type">
+                <option value="password">Password</option>
+                <option value="key">Private Key (PEM / OpenSSH)</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="ssh-pass-wrap" class="field">
+            <label for="srv-ssh-password">SSH Password</label>
+            <input id="srv-ssh-password" name="ssh_password" type="password" autocomplete="new-password">
+          </div>
+
+          <div id="ssh-key-wrap" class="field" hidden>
+            <label for="srv-ssh-private-key">SSH Private Key</label>
+            <textarea id="srv-ssh-private-key" name="ssh_private_key" rows="4" class="mono"></textarea>
+          </div>
+        </div>
+      </fieldset>
+    </div>
+    <div class="dialog-footer">
+      <button type="button" class="btn" command="close" commandfor="server-dialog">Cancel</button>
+      <button type="submit" class="btn btn-primary">Save Server</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Delete Confirmation Dialog -->
+<dialog id="delete-dialog" closedby="any" aria-labelledby="delete-dialog-title">
+  <div class="dialog-header">
+    <h1 id="delete-dialog-title">Delete Server Profile?</h1>
+  </div>
+  <form id="delete-form" method="post" action="/servers/0/delete">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="dialog-body">
+      <p>Remove server profile <strong id="delete-server-name"></strong>? Stored encrypted credentials for this server will be deleted locally (nothing on the remote server is touched).</p>
+    </div>
+    <div class="dialog-footer">
+      <button type="button" class="btn" command="close" commandfor="delete-dialog" autofocus>Cancel</button>
+      <button type="submit" class="btn btn-danger">Delete Profile</button>
+    </div>
+  </form>
+</dialog>
+{% endblock %}

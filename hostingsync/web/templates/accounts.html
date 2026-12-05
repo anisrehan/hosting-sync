@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block title %}Accounts on {{ server.name }} — hosting-sync{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>Accounts on {{ server.name }}</h1>
+    <p class="subtitle mono">{{ server.auth.panel_type | upper }} · {{ server.auth.host }}:{{ server.auth.port }}</p>
+  </div>
+  <div class="actions-row">
+    <a href="/servers" class="btn">← Back to Servers</a>
+  </div>
+</div>
+
+{% if error %}
+<div class="alert alert-error" role="alert">Could not list accounts: {{ error }}</div>
+{% endif %}
+
+<div class="field" style="max-width: 360px;">
+  <label for="account-filter">Filter Accounts</label>
+  <input id="account-filter" type="search" placeholder="Filter by domain, username, plan, or IP...">
+</div>
+
+<div id="accounts-sort-status" role="status" class="visually-hidden"></div>
+
+<div tabindex="0" role="region" aria-labelledby="accounts-caption" class="table-wrapper">
+  <table id="accounts-table" data-sortable data-status-id="accounts-sort-status">
+    <caption id="accounts-caption">{{ accounts | length }} hosting account(s) discovered</caption>
+    <thead>
+      <tr>
+        <th scope="col" data-type="text"><button type="button" aria-description="Sortable" commandfor="accounts-table" command="--sort"><span>Username</span><span class="sort-icon" aria-hidden="true"></span></button></th>
+        <th scope="col" data-type="text"><button type="button" aria-description="Sortable" commandfor="accounts-table" command="--sort"><span>Primary Domain</span><span class="sort-icon" aria-hidden="true"></span></button></th>
+        <th scope="col" data-type="text"><button type="button" aria-description="Sortable" commandfor="accounts-table" command="--sort"><span>Plan</span><span class="sort-icon" aria-hidden="true"></span></button></th>
+        <th scope="col" data-type="text"><button type="button" aria-description="Sortable" commandfor="accounts-table" command="--sort"><span>IP</span><span class="sort-icon" aria-hidden="true"></span></button></th>
+        <th scope="col" data-type="number"><button type="button" aria-description="Sortable" commandfor="accounts-table" command="--sort"><span>Disk (MB)</span><span class="sort-icon" aria-hidden="true"></span></button></th>
+        <th scope="col" data-type="text"><button type="button" aria-description="Sortable" commandfor="accounts-table" command="--sort"><span>Status</span><span class="sort-icon" aria-hidden="true"></span></button></th>
+        <th scope="col">Inspect</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% if not accounts %}
+      <tr>
+        <td colspan="7">No accounts found.</td>
+      </tr>
+      {% else %}
+      {% for acct in accounts %}
+      <tr>
+        <th scope="row" class="mono">{{ acct.username }}</th>
+        <td><strong>{{ acct.primary_domain }}</strong></td>
+        <td>{{ acct.plan or "—" }}</td>
+        <td class="mono">{{ acct.ip or "—" }}</td>
+        <td data-value="{{ acct.disk_used_mb if acct.disk_used_mb is not none else -1 }}">
+          {{ "%.1f MB"|format(acct.disk_used_mb) if acct.disk_used_mb is not none else "—" }}
+        </td>
+        <td>
+          {% if acct.suspended %}
+          <span class="badge badge-error">Suspended</span>
+          {% else %}
+          <span class="badge badge-hybrid_ssh">Active</span>
+          {% endif %}
+        </td>
+        <td>
+          <a href="/servers/{{ server.id }}/accounts/{{ acct.username | urlencode }}" class="btn btn-sm btn-primary">Inspect</a>
+        </td>
+      </tr>
+      {% endfor %}
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
