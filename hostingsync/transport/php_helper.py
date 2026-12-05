@@ -76,10 +76,13 @@ if ($action === 'ping') {
     exit;
 }
 
-function hs_is_helper_entry($rel) {
-    if ($rel === '') return true;
-    $first = strtok($rel, '/');
-    return strpos($first, '_hs_') === 0;
+function hs_is_skipped_entry($rel) {
+    $clean = ltrim(str_replace('\\', '/', (string)$rel), '/');
+    if ($clean === '') return true;
+    $parts = explode('/', $clean, 2);
+    $first = $parts[0];
+    if (strpos($first, '_hs_') === 0) return true;
+    return in_array($first, ['.ftpquota', '.well-known', 'cgi-bin', 'plesk-stat'], true);
 }
 
 function hs_is_known_config($rel) {
@@ -125,7 +128,7 @@ if ($action === 'zip_create') {
         if ($item->isLink()) continue;
         $full = $item->getPathname();
         $rel = str_replace(DIRECTORY_SEPARATOR, '/', substr($full, $base_len));
-        if ($rel === $self_base || hs_is_helper_entry($rel)) continue;
+        if ($rel === $self_base || hs_is_skipped_entry($rel)) continue;
         if ($item->isDir()) {
             $zip->addEmptyDir($rel);
         } elseif ($item->isFile()) {
@@ -259,38 +262,64 @@ if ($action === 'zip_extract') {
             'total' => $num,
             'done' => true,
             'manifest' => new stdClass(),
+            'errors' => [],
         ]);
         exit;
     }
     $end = ($limit > 0) ? min($num, $start + $limit) : $num;
-    $batch_names = [];
-    for ($i = $start; $i < $end; $i++) {
-        $entry = $zip->getNameIndex($i);
-        if ($entry !== false) {
-            $batch_names[] = $entry;
-        }
-    }
-    if (count($batch_names) > 0 && !$zip->extractTo($base, $batch_names)) {
-        $zip->close();
-        @unlink($zip_path);
-        http_response_code(500);
-        echo json_encode(['ok' => false, 'error' => 'Failed to extract zip archive batch']);
-        exit;
-    }
-    $zip->close();
-
     $self_base = basename(__FILE__);
     $manifest = [];
-    foreach ($batch_names as $entry) {
-        $norm = ltrim(str_replace('\\', '/', (string)$entry), '/');
-        if ($norm === '' || substr($norm, -1) === '/' || $norm === $self_base || hs_is_helper_entry($norm)) {
+    $errors = [];
+    $extracted_count = 0;
+    for ($i = $start; $i < $end; $i++) {
+        $entry = $zip->getNameIndex($i);
+        if ($entry === false) {
             continue;
         }
-        $full = $base . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $norm);
+        $norm = ltrim(str_replace('\\', '/', (string)$entry), '/');
+        if ($norm === '' || strpos($norm, '..') !== false || $norm === $self_base || hs_is_skipped_entry($norm)) {
+            continue;
+        }
+        $full = $base . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, rtrim($norm, '/'));
+        if (substr($norm, -1) === '/') {
+            if (!@is_dir($full)) {
+                @mkdir($full, 0755, true);
+            }
+            $extracted_count++;
+            continue;
+        }
+        if (@is_dir($full)) {
+            continue;
+        }
+        $parent = dirname($full);
+        if ($parent && !@is_dir($parent)) {
+            @mkdir($parent, 0755, true);
+        }
+        if (@is_file($full) && !@is_writable($full)) {
+            @chmod($full, 0644);
+        }
+        $in = $zip->getStream($entry);
+        if ($in === false) {
+            $errors[] = $norm . ': failed to open zip entry stream';
+            continue;
+        }
+        $out = @fopen($full, 'wb');
+        if ($out === false) {
+            fclose($in);
+            $last_err = error_get_last();
+            $why = ($last_err && isset($last_err['message'])) ? $last_err['message'] : 'cannot open target file for writing';
+            $errors[] = $norm . ': ' . $why;
+            continue;
+        }
+        stream_copy_to_stream($in, $out);
+        fclose($in);
+        fclose($out);
+        $extracted_count++;
         if (@is_file($full)) {
             $manifest[$norm] = ['size' => (int)(@filesize($full) ?: 0)];
         }
     }
+    $zip->close();
     $done = ($end >= $num);
     if ($done) {
         @unlink($zip_path);
@@ -299,11 +328,12 @@ if ($action === 'zip_extract') {
     echo json_encode([
         'ok' => true,
         'files' => count($manifest),
-        'extracted' => count($batch_names),
+        'extracted' => $extracted_count,
         'next_index' => $end,
         'total' => $num,
         'done' => $done,
         'manifest' => count($manifest) ? $manifest : new stdClass(),
+        'errors' => $errors,
     ], $flags);
     exit;
 }
@@ -675,15 +705,27 @@ class PhpHelperClient:
                     req_kwargs["extensions"] = {"sni_hostname": self.domain}
                 try:
                     resp = await client.request(method, url, **req_kwargs)
-                    if resp.status_code == 200:
-                        self._base_url = url
-                        self._base_headers = extra_hdrs
-                        return resp
-                    last_exc = RuntimeError(
-                        f"Helper {action} returned HTTP {resp.status_code}: {resp.text[:200]}"
-                    )
                 except Exception as exc:
                     last_exc = exc
+                    continue
+                if resp.status_code == 200:
+                    self._base_url = url
+                    self._base_headers = extra_hdrs
+                    return resp
+                detail = resp.text[:200]
+                try:
+                    j = resp.json()
+                    if isinstance(j, dict) and j.get("error"):
+                        detail = str(j["error"])
+                except Exception:
+                    pass
+                if self._base_url:
+                    raise RuntimeError(
+                        f"PHP helper {action} failed on {self.domain} (HTTP {resp.status_code}): {detail}"
+                    )
+                last_exc = RuntimeError(
+                    f"Helper {action} returned HTTP {resp.status_code}: {detail}"
+                )
         raise RuntimeError(f"Could not reach PHP helper on {self.domain}: {self._format_last_exc(last_exc)}")
 
     async def ping(self) -> dict:
@@ -784,6 +826,7 @@ class PhpHelperClient:
             "total": int(payload.get("total") or 0),
             "done": bool(payload.get("done", True)),
             "manifest": payload.get("manifest") or {},
+            "errors": payload.get("errors") or [],
         }
 
     def get_download_targets(self) -> list[tuple[str, str, str]]:

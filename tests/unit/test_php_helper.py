@@ -1,6 +1,11 @@
 import base64
 import json
+import os
 import re
+import shutil
+import socket
+import subprocess
+import time
 import httpx
 import pytest
 
@@ -133,3 +138,153 @@ async def test_php_helper_pull_zip_and_chunked_upload(tmp_path):
         (4, b"4567", "example.com"),
         (8, b"89", "example.com"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_php_helper_http500_after_ping_reports_helper_failure():
+    def handler(request: httpx.Request) -> httpx.Response:
+        action = request.url.params.get("action")
+        if action == "ping":
+            return httpx.Response(200, json={"ok": True, "has_zip": True})
+        if action == "zip_extract":
+            return httpx.Response(500, json={"ok": False, "error": "Disk full"})
+        return httpx.Response(404)
+
+    client = PhpHelperClient(
+        None, domain="example.com", server_ip="198.51.100.1", transport=httpx.MockTransport(handler)
+    )
+    await client.ping()
+    with pytest.raises(RuntimeError) as exc_info:
+        await client.extract_zip("_hs_x.zip")
+    msg = str(exc_info.value)
+    assert "PHP helper zip_extract failed on example.com (HTTP 500): Disk full" in msg
+    assert "Could not reach PHP helper" not in msg
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _wait_for_port(port: int, timeout: float = 3.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                return
+        except OSError:
+            time.sleep(0.05)
+    raise RuntimeError(f"PHP built-in server did not listen on 127.0.0.1:{port}")
+
+
+@pytest.mark.asyncio
+async def test_real_php_zip_create_and_batched_stream_extract(tmp_path):
+    php_bin = shutil.which("php")
+    if not php_bin:
+        pytest.skip("php binary not installed")
+    zip_check = subprocess.run([php_bin, "-r", "exit(class_exists('ZipArchive') ? 0 : 1);"])
+    if zip_check.returncode != 0:
+        pytest.skip("PHP ZipArchive extension not available")
+
+    src_dir = tmp_path / "src_docroot"
+    dst_dir = tmp_path / "dst_docroot"
+    src_dir.mkdir()
+    dst_dir.mkdir()
+
+    # Source site files + panel-managed entries
+    (src_dir / ".htaccess").write_text("RewriteEngine On\n")
+    (src_dir / "index.php").write_text("<?php echo 'hello';\n")
+    (src_dir / "wp-config.php").write_text("<?php define('DB_NAME', 'site_db');\n")
+    (src_dir / "wp-content" / "uploads").mkdir(parents=True)
+    (src_dir / "wp-content" / "uploads" / "a.txt").write_text("asset payload")
+    (src_dir / ".well-known").mkdir()
+    (src_dir / ".well-known" / "test.txt").write_text("panel ssl challenge")
+    (src_dir / ".ftpquota").write_text("999")
+    (src_dir / "cgi-bin").mkdir()
+    (src_dir / "cgi-bin" / "x.cgi").write_text("#!/bin/sh\n")
+
+    # Pre-existing read-only .htaccess and panel .well-known on target
+    (dst_dir / ".htaccess").write_text("# default read-only htaccess")
+    os.chmod(dst_dir / ".htaccess", 0o444)
+    (dst_dir / ".well-known").mkdir()
+    (dst_dir / ".well-known" / "keep.txt").write_text("keep")
+
+    src_helper = PhpHelperClient(None, domain="127.0.0.1")
+    dst_helper = PhpHelperClient(None, domain="127.0.0.1")
+    (src_dir / src_helper.filename).write_text(src_helper.render_script())
+    (dst_dir / dst_helper.filename).write_text(dst_helper.render_script())
+
+    src_port = _free_port()
+    dst_port = _free_port()
+    src_proc = subprocess.Popen(
+        [php_bin, "-S", f"127.0.0.1:{src_port}", "-t", str(src_dir)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    dst_proc = subprocess.Popen(
+        [php_bin, "-S", f"127.0.0.1:{dst_port}", "-t", str(dst_dir)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        _wait_for_port(src_port)
+        _wait_for_port(dst_port)
+        src_helper.domain = f"127.0.0.1:{src_port}"
+        dst_helper.domain = f"127.0.0.1:{dst_port}"
+
+        assert (await src_helper.ping())["has_zip"] is True
+        assert (await dst_helper.ping())["has_zip"] is True
+
+        created = await src_helper.create_zip()
+        assert created["zip_sha256"]
+        assert ".htaccess" in created["manifest"]
+        assert "index.php" in created["manifest"]
+        assert "wp-config.php" in created["manifest"]
+        assert "wp-content/uploads/a.txt" in created["manifest"]
+        # Panel-managed entries were excluded from archive
+        assert all(
+            not k.startswith((".well-known", "cgi-bin", ".ftpquota"))
+            for k in created["manifest"]
+        )
+
+        # Download bundle from src and upload in chunks to dst
+        local_zip = tmp_path / "downloaded.zip"
+        await src_helper.download_zip(local_zip)
+        remote_zip = "_hs_deadbeef1234.zip"
+        await dst_helper.upload_zip_chunked(remote_zip, local_zip, chunk_size=128)
+
+        # Batched extraction (limit=2 forces multiple batches)
+        dst_manifest = {}
+        start = 0
+        batches = 0
+        while True:
+            batches += 1
+            batch = await dst_helper.extract_zip(
+                remote_zip,
+                start=start,
+                limit=2,
+                expected_sha256=created["zip_sha256"] if start == 0 else "",
+            )
+            assert batch["errors"] == []
+            dst_manifest.update(batch["manifest"])
+            if batch["done"]:
+                break
+            start = batch["next_index"]
+
+        assert batches >= 2
+        assert not (dst_dir / remote_zip).exists()
+        assert (dst_dir / ".htaccess").read_text() == "RewriteEngine On\n"
+        assert (dst_dir / "index.php").read_text() == "<?php echo 'hello';\n"
+        assert (dst_dir / "wp-config.php").read_text() == "<?php define('DB_NAME', 'site_db');\n"
+        assert (dst_dir / "wp-content" / "uploads" / "a.txt").read_text() == "asset payload"
+        assert (dst_dir / ".well-known" / "keep.txt").read_text() == "keep"
+        assert not (dst_dir / ".well-known" / "test.txt").exists()
+        assert dst_manifest == created["manifest"]
+
+        await src_helper.cleanup()
+        await dst_helper.cleanup()
+    finally:
+        for p in (src_proc, dst_proc):
+            p.terminate()
+            p.wait(timeout=5)

@@ -886,8 +886,9 @@ class MigrationOrchestrator:
             extract_params = inspect.signature(dst_helper.extract_zip).parameters
             if "start" in extract_params:
                 dst_manifest: dict = {}
+                extract_errors: list[str] = []
                 start_idx = 0
-                batch_limit = 500
+                batch_limit = 1000
                 zip_sha256 = zip_info.get("zip_sha256", "")
                 while True:
                     if stop_ev.is_set():
@@ -899,6 +900,8 @@ class MigrationOrchestrator:
                         expected_sha256=zip_sha256 if start_idx == 0 else "",
                     )
                     dst_manifest.update(batch.get("manifest") or {})
+                    if batch.get("errors"):
+                        extract_errors.extend(str(e) for e in batch["errors"])
                     next_idx = int(batch.get("next_index") or 0)
                     total_entries = int(batch.get("total") or 0)
                     if total_entries > 0:
@@ -914,6 +917,14 @@ class MigrationOrchestrator:
                     if next_idx <= start_idx:
                         raise RuntimeError("Zip batch extraction did not advance.")
                     start_idx = next_idx
+                if extract_errors:
+                    self._log(
+                        job_id,
+                        f"Skipped {len(extract_errors)} unwritable file(s) during extraction: {', '.join(extract_errors[:10])}",
+                        "transfer_files",
+                        level="warning",
+                        secrets_list=all_secrets,
+                    )
             else:
                 ext_info = await dst_helper.extract_zip(remote_zip_name)
                 dst_manifest = ext_info.get("manifest", {})
