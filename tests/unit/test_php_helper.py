@@ -1,5 +1,11 @@
+import base64
+import json
 import re
-from hostingsync.transport.php_helper import render_php_helper
+import httpx
+import pytest
+
+from hostingsync.core.models import FtpCredentials
+from hostingsync.transport.php_helper import PhpHelperClient, render_php_helper
 
 
 def test_render_php_helper_embeds_token_and_expiry():
@@ -10,3 +16,62 @@ def test_render_php_helper_embeds_token_and_expiry():
     assert int(m.group(1)) > 0
     assert "hash_equals(HS_TOKEN, $hdr)" in script
     assert "unlink(__FILE__)" in script
+    assert "zip_create" in script
+    assert "zip_download" in script
+    assert "zip_extract" in script
+    assert "has_zip" in script
+
+
+@pytest.mark.asyncio
+async def test_php_helper_client_zip_roundtrip_and_sni(tmp_path):
+    seen_sni: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_sni.append(str(request.extensions.get("sni_hostname") or ""))
+        action = request.url.params.get("action")
+        if action == "ping":
+            return httpx.Response(200, json={"ok": True, "has_zip": True})
+        if action == "zip_create":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "files": 2,
+                    "bytes": 120,
+                    "zip_size": 80,
+                    "zip_name": "_hs_bundle_tok.zip",
+                    "manifest": {"wp-config.php": {"size": 20, "sha256": "aaa"}},
+                    "configs_b64": {
+                        "wp-config.php": base64.b64encode(b"DB_PASSWORD='secret'").decode("ascii")
+                    },
+                },
+            )
+        if action == "zip_download":
+            payload = b"PK\x03\x04dummyzip"
+            return httpx.Response(200, content=payload, headers={"Content-Length": str(len(payload))})
+        if action == "zip_extract":
+            body = json.loads(request.content.decode("utf-8"))
+            assert body["zip_name"] == "_hs_up_1234.zip"
+            return httpx.Response(
+                200,
+                json={"ok": True, "files": 2, "manifest": {"wp-config.php": {"size": 20, "sha256": "aaa"}}},
+            )
+        return httpx.Response(404)
+
+    ftp = FtpCredentials(host="198.51.100.1", username="u", password="p")
+    client = PhpHelperClient(
+        ftp, domain="example.com", server_ip="198.51.100.1", transport=httpx.MockTransport(handler)
+    )
+    assert (await client.ping())["has_zip"] is True
+    created = await client.create_zip()
+    assert created["files"] == 2
+    assert created["configs"]["wp-config.php"] == "DB_PASSWORD='secret'"
+
+    dl_path = tmp_path / "bundle.zip"
+    size = await client.download_zip(dl_path)
+    assert size == len(b"PK\x03\x04dummyzip")
+    assert dl_path.read_bytes() == b"PK\x03\x04dummyzip"
+
+    ext = await client.extract_zip("_hs_up_1234.zip")
+    assert ext["files"] == 2
+    assert seen_sni and all(s == "example.com" for s in seen_sni)

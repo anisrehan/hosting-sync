@@ -1,8 +1,11 @@
-"""One-shot token-protected PHP helper for API-only DB dump/import and target verification."""
+"""One-shot token-protected PHP helper for API-only zip/DB dump/import and target verification."""
+import base64
 import gzip
+from pathlib import Path
 import secrets
+import threading
 import time
-from typing import Optional
+from typing import Callable, Optional
 import httpx
 
 from hostingsync.core.models import FtpCredentials
@@ -11,10 +14,31 @@ from hostingsync.transport.ftp_relay import FtpClient
 _PHP_HELPER_TEMPLATE = r'''<?php
 define('HS_TOKEN', '__TOKEN__');
 define('HS_EXPIRES', __EXPIRES__);
-@set_time_limit(300);
+@set_time_limit(600);
 @ini_set('memory_limit', '512M');
 
+function hs_zip_dir() {
+    $tmp = function_exists('sys_get_temp_dir') ? @sys_get_temp_dir() : '';
+    if ($tmp && @is_dir($tmp) && @is_writable($tmp)) {
+        return rtrim($tmp, "/\\");
+    }
+    return __DIR__;
+}
+
+function hs_bundle_name() {
+    return '_hs_bundle_' . substr(HS_TOKEN, 0, 16) . '.zip';
+}
+
+function hs_cleanup_zips() {
+    $name = hs_bundle_name();
+    foreach ([hs_zip_dir(), __DIR__] as $dir) {
+        $p = $dir . DIRECTORY_SEPARATOR . $name;
+        if (@is_file($p)) { @unlink($p); }
+    }
+}
+
 if (time() > HS_EXPIRES) {
+    hs_cleanup_zips();
     @unlink(__FILE__);
     http_response_code(410);
     header('Content-Type: application/json');
@@ -33,6 +57,7 @@ if (!hash_equals(HS_TOKEN, $hdr)) {
 $action = isset($_GET['action']) ? $_GET['action'] : (isset($_POST['action']) ? $_POST['action'] : 'ping');
 
 if ($action === 'cleanup') {
+    hs_cleanup_zips();
     @unlink(__FILE__);
     header('Content-Type: application/json');
     echo json_encode(['ok' => true]);
@@ -46,7 +71,181 @@ if ($action === 'ping') {
         'php' => PHP_VERSION,
         'has_mysqli' => class_exists('mysqli'),
         'has_zlib' => function_exists('gzencode'),
+        'has_zip' => class_exists('ZipArchive'),
     ]);
+    exit;
+}
+
+function hs_is_helper_entry($rel) {
+    if ($rel === '') return true;
+    $first = strtok($rel, '/');
+    return strpos($first, '_hs_') === 0;
+}
+
+function hs_is_known_config($rel) {
+    $norm = strtolower(ltrim(str_replace('\\', '/', $rel), '/'));
+    $base = basename($norm);
+    if ($base === 'wp-config.php' || $base === '.env' || $base === 'configuration.php') return true;
+    if (substr($norm, -15) === 'app/etc/env.php' || substr($norm, -26) === 'sites/default/settings.php') return true;
+    return false;
+}
+
+if ($action === 'zip_create') {
+    header('Content-Type: application/json');
+    if (!class_exists('ZipArchive')) {
+        http_response_code(500);
+        echo json_encode(['ok' => false, 'error' => 'ZipArchive extension not installed']);
+        exit;
+    }
+    $base = realpath(__DIR__);
+    if ($base === false) {
+        http_response_code(500);
+        echo json_encode(['ok' => false, 'error' => 'Invalid docroot']);
+        exit;
+    }
+    $zip_path = hs_zip_dir() . DIRECTORY_SEPARATOR . hs_bundle_name();
+    @unlink($zip_path);
+    $zip = new ZipArchive();
+    if ($zip->open($zip_path, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
+        http_response_code(500);
+        echo json_encode(['ok' => false, 'error' => 'Failed to open zip archive for writing']);
+        exit;
+    }
+    $self_base = basename(__FILE__);
+    $manifest = [];
+    $configs_b64 = [];
+    $total_bytes = 0;
+    $it = new RecursiveIteratorIterator(
+        new RecursiveDirectoryIterator($base, FilesystemIterator::SKIP_DOTS),
+        RecursiveIteratorIterator::SELF_FIRST
+    );
+    $base_len = strlen($base) + 1;
+    foreach ($it as $item) {
+        if ($item->isLink()) continue;
+        $full = $item->getPathname();
+        $rel = str_replace(DIRECTORY_SEPARATOR, '/', substr($full, $base_len));
+        if ($rel === $self_base || hs_is_helper_entry($rel)) continue;
+        if ($item->isDir()) {
+            $zip->addEmptyDir($rel);
+        } elseif ($item->isFile()) {
+            $sz = @filesize($full);
+            if ($sz === false) $sz = 0;
+            $zip->addFile($full, $rel);
+            $manifest[$rel] = [
+                'size' => $sz,
+                'sha256' => @hash_file('sha256', $full) ?: '',
+            ];
+            $total_bytes += $sz;
+            if (hs_is_known_config($rel) && $sz <= 1048576) {
+                $raw_cfg = @file_get_contents($full);
+                if ($raw_cfg !== false) {
+                    $configs_b64[$rel] = base64_encode($raw_cfg);
+                }
+            }
+        }
+    }
+    $zip->close();
+    $zip_size = @is_file($zip_path) ? (int)@filesize($zip_path) : 0;
+    $flags = defined('JSON_INVALID_UTF8_SUBSTITUTE') ? JSON_INVALID_UTF8_SUBSTITUTE : 0;
+    echo json_encode([
+        'ok' => true,
+        'files' => count($manifest),
+        'bytes' => $total_bytes,
+        'zip_size' => $zip_size,
+        'zip_name' => basename($zip_path),
+        'manifest' => $manifest,
+        'configs_b64' => $configs_b64,
+    ], $flags);
+    exit;
+}
+
+if ($action === 'zip_download') {
+    $name = hs_bundle_name();
+    $zip_path = hs_zip_dir() . DIRECTORY_SEPARATOR . $name;
+    if (!@is_file($zip_path)) {
+        $zip_path = __DIR__ . DIRECTORY_SEPARATOR . $name;
+    }
+    if (!@is_file($zip_path)) {
+        http_response_code(404);
+        header('Content-Type: application/json');
+        echo json_encode(['ok' => false, 'error' => 'Zip archive not found']);
+        exit;
+    }
+    while (ob_get_level()) { ob_end_clean(); }
+    header('Content-Type: application/octet-stream');
+    header('Content-Length: ' . filesize($zip_path));
+    readfile($zip_path);
+    exit;
+}
+
+if ($action === 'zip_extract') {
+    header('Content-Type: application/json');
+    if (!class_exists('ZipArchive')) {
+        http_response_code(500);
+        echo json_encode(['ok' => false, 'error' => 'ZipArchive extension not installed']);
+        exit;
+    }
+    $raw = file_get_contents('php://input');
+    $payload = json_decode($raw, true);
+    $zip_name = isset($payload['zip_name']) ? (string)$payload['zip_name'] : '';
+    if (!preg_match('/^_hs_[a-f0-9]+\.zip$/', $zip_name)) {
+        http_response_code(400);
+        echo json_encode(['ok' => false, 'error' => 'Invalid zip_name']);
+        exit;
+    }
+    $zip_path = __DIR__ . DIRECTORY_SEPARATOR . $zip_name;
+    if (!@is_file($zip_path)) {
+        http_response_code(404);
+        echo json_encode(['ok' => false, 'error' => 'Uploaded zip archive not found']);
+        exit;
+    }
+    $zip = new ZipArchive();
+    if ($zip->open($zip_path) !== true) {
+        http_response_code(500);
+        echo json_encode(['ok' => false, 'error' => 'Failed to open uploaded zip archive']);
+        exit;
+    }
+    for ($i = 0; $i < $zip->numFiles; $i++) {
+        $entry = $zip->getNameIndex($i);
+        $norm = str_replace('\\', '/', (string)$entry);
+        if (strpos($norm, '..') !== false || substr($norm, 0, 1) === '/') {
+            $zip->close();
+            @unlink($zip_path);
+            http_response_code(400);
+            echo json_encode(['ok' => false, 'error' => 'Unsafe path in zip archive']);
+            exit;
+        }
+    }
+    $base = realpath(__DIR__);
+    if ($base === false || !$zip->extractTo($base)) {
+        $zip->close();
+        @unlink($zip_path);
+        http_response_code(500);
+        echo json_encode(['ok' => false, 'error' => 'Failed to extract zip archive']);
+        exit;
+    }
+    $zip->close();
+    @unlink($zip_path);
+
+    $self_base = basename(__FILE__);
+    $manifest = [];
+    $it = new RecursiveIteratorIterator(
+        new RecursiveDirectoryIterator($base, FilesystemIterator::SKIP_DOTS),
+        RecursiveIteratorIterator::LEAVES_ONLY
+    );
+    $base_len = strlen($base) + 1;
+    foreach ($it as $item) {
+        if ($item->isLink() || !$item->isFile()) continue;
+        $full = $item->getPathname();
+        $rel = str_replace(DIRECTORY_SEPARATOR, '/', substr($full, $base_len));
+        if ($rel === $self_base || hs_is_helper_entry($rel)) continue;
+        $manifest[$rel] = [
+            'size' => (int)(@filesize($full) ?: 0),
+            'sha256' => @hash_file('sha256', $full) ?: '',
+        ];
+    }
+    $flags = defined('JSON_INVALID_UTF8_SUBSTITUTE') ? JSON_INVALID_UTF8_SUBSTITUTE : 0;
+    echo json_encode(['ok' => true, 'files' => count($manifest), 'manifest' => $manifest], $flags);
     exit;
 }
 
@@ -231,6 +430,27 @@ class PhpHelperClient:
                 ftp.delete_file(self.filename)
             self._uploaded = False
 
+    def _candidates(self) -> list[tuple[str, dict[str, str]]]:
+        if self._base_url:
+            return [(self._base_url, self._base_headers)]
+        candidates: list[tuple[str, dict[str, str]]] = []
+        if self.server_ip:
+            candidates.append((f"https://{self.server_ip}/{self.filename}", {"Host": self.domain}))
+            candidates.append((f"http://{self.server_ip}/{self.filename}", {"Host": self.domain}))
+        candidates.append((f"https://{self.domain}/{self.filename}", {}))
+        candidates.append((f"http://{self.domain}/{self.filename}", {}))
+        return candidates
+
+    def _helper_timeout(self) -> httpx.Timeout:
+        return httpx.Timeout(connect=30.0, read=600.0, write=60.0, pool=30.0)
+
+    def _format_last_exc(self, last_exc: Optional[Exception]) -> str:
+        if last_exc and str(last_exc):
+            return f"{type(last_exc).__name__}: {last_exc}"
+        if last_exc:
+            return type(last_exc).__name__
+        return "Unknown error"
+
     async def _request(
         self,
         method: str,
@@ -240,18 +460,11 @@ class PhpHelperClient:
         files: Optional[dict] = None,
         json_body: Optional[dict] = None,
     ) -> httpx.Response:
-        if self._base_url:
-            candidates = [(self._base_url, self._base_headers)]
-        else:
-            candidates = []
-            if self.server_ip:
-                candidates.append((f"https://{self.server_ip}/{self.filename}", {"Host": self.domain}))
-                candidates.append((f"http://{self.server_ip}/{self.filename}", {"Host": self.domain}))
-            candidates.append((f"https://{self.domain}/{self.filename}", {}))
-            candidates.append((f"http://{self.domain}/{self.filename}", {}))
-
+        candidates = self._candidates()
         last_exc: Optional[Exception] = None
-        async with httpx.AsyncClient(verify=False, timeout=180.0, transport=self._transport) as client:
+        async with httpx.AsyncClient(
+            verify=False, timeout=self._helper_timeout(), transport=self._transport
+        ) as client:
             for url, extra_hdrs in candidates:
                 headers = {"X-HS-Token": self.token, **extra_hdrs}
                 req_kwargs: dict = {
@@ -274,16 +487,86 @@ class PhpHelperClient:
                     )
                 except Exception as exc:
                     last_exc = exc
-        err_detail = (
-            f"{type(last_exc).__name__}: {last_exc}"
-            if last_exc and str(last_exc)
-            else (type(last_exc).__name__ if last_exc else "Unknown error")
-        )
-        raise RuntimeError(f"Could not reach PHP helper on {self.domain}: {err_detail}")
+        raise RuntimeError(f"Could not reach PHP helper on {self.domain}: {self._format_last_exc(last_exc)}")
 
     async def ping(self) -> dict:
         resp = await self._request("GET", "ping")
         return resp.json()
+
+    async def create_zip(self) -> dict:
+        resp = await self._request("POST", "zip_create")
+        payload = resp.json()
+        if not payload.get("ok"):
+            raise RuntimeError(payload.get("error") or "PHP zip_create failed.")
+        raw_cfgs = payload.get("configs_b64") or {}
+        configs: dict[str, str] = {}
+        for rel, b64_val in raw_cfgs.items():
+            try:
+                configs[rel] = base64.b64decode(b64_val).decode("utf-8", errors="replace")
+            except Exception:
+                pass
+        return {
+            "files": int(payload.get("files") or 0),
+            "bytes": int(payload.get("bytes") or 0),
+            "zip_size": int(payload.get("zip_size") or 0),
+            "zip_name": str(payload.get("zip_name") or ""),
+            "manifest": payload.get("manifest") or {},
+            "configs": configs,
+        }
+
+    async def download_zip(
+        self,
+        dest_path: Path,
+        progress_cb: Optional[Callable[[int, int], None]] = None,
+        stop_event: Optional[threading.Event] = None,
+    ) -> int:
+        candidates = self._candidates()
+        last_exc: Optional[Exception] = None
+        async with httpx.AsyncClient(
+            verify=False, timeout=self._helper_timeout(), transport=self._transport
+        ) as client:
+            for url, extra_hdrs in candidates:
+                headers = {"X-HS-Token": self.token, **extra_hdrs}
+                req_kwargs: dict = {"params": {"action": "zip_download"}, "headers": headers}
+                if url.startswith("https://") and "Host" in extra_hdrs:
+                    req_kwargs["extensions"] = {"sni_hostname": self.domain}
+                try:
+                    async with client.stream("GET", url, **req_kwargs) as resp:
+                        if resp.status_code != 200:
+                            body = await resp.aread()
+                            last_exc = RuntimeError(
+                                f"Helper zip_download returned HTTP {resp.status_code}: {body[:200].decode('utf-8', errors='replace')}"
+                            )
+                            continue
+                        self._base_url = url
+                        self._base_headers = extra_hdrs
+                        total_hdr = resp.headers.get("content-length")
+                        total_bytes = int(total_hdr) if (total_hdr and total_hdr.isdigit()) else 0
+                        downloaded = 0
+                        with Path(dest_path).open("wb") as fh:
+                            async for chunk in resp.aiter_bytes(65536):
+                                if stop_event and stop_event.is_set():
+                                    raise InterruptedError("Zip download stopped by user.")
+                                fh.write(chunk)
+                                downloaded += len(chunk)
+                                if progress_cb:
+                                    progress_cb(downloaded, total_bytes)
+                        return downloaded
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    last_exc = exc
+        raise RuntimeError(f"Could not download zip from PHP helper on {self.domain}: {self._format_last_exc(last_exc)}")
+
+    async def extract_zip(self, zip_name: str) -> dict:
+        resp = await self._request("POST", "zip_extract", json_body={"zip_name": zip_name})
+        payload = resp.json()
+        if not payload.get("ok"):
+            raise RuntimeError(payload.get("error") or "PHP zip_extract failed.")
+        return {
+            "files": int(payload.get("files") or 0),
+            "manifest": payload.get("manifest") or {},
+        }
 
     async def dump_db(self, db: str, user: str, password: str, host: str = "localhost") -> bytes:
         resp = await self._request(

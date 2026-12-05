@@ -38,6 +38,7 @@ def create_app(
 ) -> FastAPI:
     """Create and configure the hosting-sync FastAPI web application."""
     store = StateStore(db_path=db_path)
+    store.recover_interrupted_jobs()
     make_adapter = adapter_factory or (lambda auth: get_adapter(auth))
     orch = orchestrator or MigrationOrchestrator(store=store, adapter_factory=make_adapter)
 

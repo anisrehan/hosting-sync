@@ -590,3 +590,19 @@ class StateStore:
                 (job_id, after_id),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def recover_interrupted_jobs(self) -> int:
+        """Reset any stale 'running' jobs/steps (left behind by server restart) to 'stopped'."""
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE migration_jobs SET status = 'stopped', updated_at = CURRENT_TIMESTAMP "
+                "WHERE status = 'running'"
+            )
+            conn.execute(
+                "UPDATE migration_steps SET status = 'stopped', "
+                "message = 'Interrupted by server restart — click Start / Resume', "
+                "finished_at = CURRENT_TIMESTAMP "
+                "WHERE status = 'running'"
+            )
+            conn.commit()
+            return int(cur.rowcount or 0)

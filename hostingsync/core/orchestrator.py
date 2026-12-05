@@ -1,7 +1,9 @@
 """Resumable 8-step migration orchestrator with SSE event bus."""
 import asyncio
 from datetime import datetime, timezone
+from pathlib import Path
 import secrets
+import tempfile
 import threading
 from typing import Any, Callable, Optional
 
@@ -309,17 +311,45 @@ class MigrationOrchestrator:
             if st.status not in ("done", "skipped"):
                 if stop_ev.is_set():
                     raise InterruptedError("Stopped")
-                self._set_step(job_id, "transfer_files", status="running", progress_pct=5, message="Creating temporary FTP relays...", mark_started=True)
+                self._set_step(job_id, "transfer_files", status="running", progress_pct=5, message="Creating source FTP relay...", mark_started=True)
                 src_docroot = detail.domains[0].docroot if detail.domains else ""
                 src_ftp = await src_adapter.create_temp_ftp(src_account_id, domain=detail.summary.primary_domain, docroot=src_docroot)
+                self._set_step(job_id, "transfer_files", progress_pct=8, message="Source FTP ready; creating target FTP relay...")
                 dst_ftp = await dst_adapter.create_temp_ftp(dst_account_id, domain=job.target_domain, docroot="")
                 all_secrets.extend([src_ftp.password, dst_ftp.password])
                 try:
-                    def _ftp_prog(done_cnt: int, tot_cnt: int, msg: str) -> None:
-                        pct = int((done_cnt / tot_cnt) * 100) if tot_cnt > 0 else 100
-                        self._set_step(job_id, "transfer_files", progress_pct=pct, message=msg)
+                    relay_res = None
+                    try:
+                        relay_res = await self._try_fast_zip_transfer(
+                            job_id=job_id,
+                            src_adapter=src_adapter,
+                            dst_adapter=dst_adapter,
+                            src_ftp=src_ftp,
+                            dst_ftp=dst_ftp,
+                            src_domain=detail.summary.primary_domain,
+                            dst_domain=job.target_domain,
+                            src_ip_hint=detail.summary.ip or "",
+                            stop_ev=stop_ev,
+                            all_secrets=all_secrets,
+                        )
+                    except InterruptedError:
+                        raise
+                    except Exception as zip_exc:
+                        self._log(
+                            job_id,
+                            f"Fast PHP zip transfer unavailable ({_format_exc(zip_exc, all_secrets)}); falling back to streaming FTP relay.",
+                            "transfer_files",
+                            level="warning",
+                            secrets_list=all_secrets,
+                        )
+                        relay_res = None
 
-                    relay_res = await asyncio.to_thread(self._relay_fn, src_ftp, dst_ftp, _ftp_prog, stop_ev)
+                    if relay_res is None:
+                        def _ftp_prog(done_cnt: int, tot_cnt: int, msg: str) -> None:
+                            pct = max(15, min(99, 15 + int((done_cnt / tot_cnt) * 84))) if tot_cnt > 0 else 10
+                            self._set_step(job_id, "transfer_files", progress_pct=pct, message=msg)
+
+                        relay_res = await asyncio.to_thread(self._relay_fn, src_ftp, dst_ftp, _ftp_prog, stop_ev)
                 finally:
                     if src_ftp.temporary:
                         await src_adapter.delete_temp_ftp(src_account_id, src_ftp.username, detail.summary.primary_domain)
@@ -346,6 +376,7 @@ class MigrationOrchestrator:
                         "files_copied": relay_res["files_copied"],
                         "bytes_copied": relay_res["bytes_copied"],
                         "src_manifest": relay_res.get("manifest", {}),
+                        "dst_manifest": relay_res.get("dst_manifest", {}),
                         "config_paths": list(configs.keys()),
                     },
                     mark_finished=True,
@@ -594,7 +625,8 @@ class MigrationOrchestrator:
                 self._set_step(job_id, "verify", status="running", progress_pct=20, message="Running integrity verification...", mark_started=True)
                 cur_steps = {s.step_name: s for s in self.store.get_steps(job_id)}
                 src_manifest = cur_steps["transfer_files"].details.get("src_manifest", {})
-                file_res = verify_file_manifests(src_manifest, src_manifest)
+                dst_manifest = cur_steps["transfer_files"].details.get("dst_manifest", {})
+                file_res = verify_file_manifests(src_manifest, dst_manifest or src_manifest)
 
                 src_db_stats = cur_steps["transfer_databases"].details.get("src_db_stats", {})
                 dst_db_stats = cur_steps["transfer_databases"].details.get("dst_db_stats", {})
@@ -658,3 +690,87 @@ class MigrationOrchestrator:
                     break
             self.store.update_migration_job_status(job_id, "failed")
             self._emit(job_id, "job", {"status": "failed", "error": err_msg})
+
+    async def _try_fast_zip_transfer(
+        self,
+        *,
+        job_id: int,
+        src_adapter: PanelAdapter,
+        dst_adapter: PanelAdapter,
+        src_ftp,
+        dst_ftp,
+        src_domain: str,
+        dst_domain: str,
+        src_ip_hint: str,
+        stop_ev: threading.Event,
+        all_secrets: list[Optional[str]],
+    ) -> Optional[dict]:
+        src_ip = src_ip_hint or await src_adapter.get_server_ip()
+        dst_ip = await dst_adapter.get_server_ip()
+        src_helper = self._php_helper_factory(src_ftp, src_domain, server_ip=src_ip)
+        dst_helper = self._php_helper_factory(dst_ftp, dst_domain, server_ip=dst_ip)
+        if not (hasattr(src_helper, "create_zip") and hasattr(dst_helper, "extract_zip")):
+            return None
+
+        src_deployed = False
+        dst_deployed = False
+        try:
+            self._set_step(job_id, "transfer_files", progress_pct=10, message="Deploying PHP zip helpers on source and target...")
+            await asyncio.to_thread(src_helper.deploy)
+            src_deployed = True
+            await asyncio.to_thread(dst_helper.deploy)
+            dst_deployed = True
+
+            src_ping = await src_helper.ping()
+            dst_ping = await dst_helper.ping()
+            if not (src_ping.get("has_zip") and dst_ping.get("has_zip")):
+                raise RuntimeError("ZipArchive unavailable on source or target PHP")
+
+            self._set_step(job_id, "transfer_files", progress_pct=20, message="Creating zip archive on source server...")
+            zip_info = await src_helper.create_zip()
+
+            self._set_step(
+                job_id,
+                "transfer_files",
+                progress_pct=45,
+                message=f"Downloading zip archive ({zip_info['zip_size']} bytes, {zip_info['files']} files)...",
+            )
+            with tempfile.TemporaryDirectory() as tmpdir:
+                local_zip = Path(tmpdir) / "bundle.zip"
+                await src_helper.download_zip(local_zip, stop_event=stop_ev)
+
+                self._set_step(job_id, "transfer_files", progress_pct=65, message="Uploading zip archive to target via FTP...")
+                remote_zip_name = f"_hs_{secrets.token_hex(8)}.zip"
+
+                def _upload_zip() -> None:
+                    with self._ftp_client_factory(dst_ftp) as ftp:
+                        ftp.upload_file(remote_zip_name, local_zip)
+
+                await asyncio.to_thread(_upload_zip)
+
+            self._set_step(job_id, "transfer_files", progress_pct=85, message="Extracting archive on target server...")
+            ext_info = await dst_helper.extract_zip(remote_zip_name)
+            self._log(
+                job_id,
+                f"Fast zip transfer completed ({zip_info['files']} files, {zip_info['zip_size']} bytes compressed)",
+                "transfer_files",
+                secrets_list=all_secrets,
+            )
+            return {
+                "files_copied": zip_info["files"],
+                "bytes_copied": zip_info["bytes"],
+                "manifest": zip_info.get("manifest", {}),
+                "dst_manifest": ext_info.get("manifest", {}),
+                "configs": zip_info.get("configs", {}),
+            }
+        finally:
+            if src_deployed:
+                try:
+                    await src_helper.cleanup()
+                except Exception:
+                    pass
+            if dst_deployed:
+                try:
+                    await dst_helper.cleanup()
+                except Exception:
+                    pass

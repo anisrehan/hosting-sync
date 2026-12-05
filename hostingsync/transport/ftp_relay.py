@@ -2,6 +2,7 @@
 import ftplib
 import hashlib
 import io
+from pathlib import Path
 import posixpath
 import ssl
 import threading
@@ -14,10 +15,24 @@ ProgressCallback = Callable[[int, int, str], None]
 _MAX_CONFIG_BYTES = 1024 * 1024
 
 
+class _ReusedFTP_TLS(ftplib.FTP_TLS):
+    """FTP_TLS subclass that reuses the control TLS session on data connections (Pure-FTPd/ProFTPD)."""
+
+    def ntransfercmd(self, cmd, rest=None):
+        conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
+        if self._prot_p:
+            conn = self.context.wrap_socket(
+                conn,
+                server_hostname=self.host,
+                session=getattr(self.sock, "session", None),
+            )
+        return conn, size
+
+
 class FtpClient:
     """Wrapper around ftplib.FTP_TLS (with plain FTP fallback) for file relay and helper upload."""
 
-    def __init__(self, creds: FtpCredentials, timeout: float = 30.0):
+    def __init__(self, creds: FtpCredentials, timeout: float = 60.0):
         self.creds = creds
         self.timeout = timeout
         self._ftp: Optional[ftplib.FTP] = None
@@ -39,10 +54,11 @@ class FtpClient:
                 ctx = ssl.create_default_context()
                 ctx.check_hostname = False
                 ctx.verify_mode = ssl.CERT_NONE
-                ftp = ftplib.FTP_TLS(context=ctx, timeout=self.timeout)
+                ftp = _ReusedFTP_TLS(context=ctx, timeout=self.timeout)
                 ftp.connect(self.creds.host, int(self.creds.port or 21))
                 ftp.login(self.creds.username, self.creds.password)
                 ftp.prot_p()
+                ftp.set_pasv(True)
                 self._ftp = ftp
                 self._chdir_root(self._ftp)
                 return
@@ -52,6 +68,7 @@ class FtpClient:
         ftp_plain = ftplib.FTP(timeout=self.timeout)
         ftp_plain.connect(self.creds.host, int(self.creds.port or 21))
         ftp_plain.login(self.creds.username, self.creds.password)
+        ftp_plain.set_pasv(True)
         self._ftp = ftp_plain
         self._chdir_root(self._ftp)
 
@@ -116,11 +133,22 @@ class FtpClient:
             entries.append((name, is_dir, size))
         return entries
 
-    def walk_files(self, base_dir: str = ".") -> list[tuple[str, int]]:
+    def walk_files(
+        self,
+        base_dir: str = ".",
+        progress_cb: Optional[ProgressCallback] = None,
+        stop_event: Optional[threading.Event] = None,
+    ) -> list[tuple[str, int]]:
         """Recursively collect (relative_path, size) for all files under base_dir."""
         results: list[tuple[str, int]] = []
+        dirs_scanned = 0
+        last_reported_files = 0
 
         def _walk(cur_dir: str, rel_prefix: str) -> None:
+            nonlocal dirs_scanned, last_reported_files
+            if stop_event and stop_event.is_set():
+                raise InterruptedError("File transfer stopped by user.")
+            dirs_scanned += 1
             for name, is_dir, size in self._list_dir(cur_dir):
                 child_remote = posixpath.join(cur_dir, name) if cur_dir != "." else name
                 child_rel = posixpath.join(rel_prefix, name) if rel_prefix else name
@@ -128,6 +156,17 @@ class FtpClient:
                     _walk(child_remote, child_rel)
                 else:
                     results.append((child_rel, size))
+            if progress_cb and (
+                dirs_scanned == 1
+                or dirs_scanned % 5 == 0
+                or len(results) - last_reported_files >= 50
+            ):
+                last_reported_files = len(results)
+                progress_cb(
+                    0,
+                    0,
+                    f"Scanning source files: {len(results)} files in {dirs_scanned} folders...",
+                )
 
         _walk(base_dir, "")
         return results
@@ -159,6 +198,17 @@ class FtpClient:
             self.ensure_dir(parent, created_cache=created_cache)
         self.ftp.storbinary(f"STOR {remote_path}", io.BytesIO(data))
 
+    def upload_file(self, remote_path: str, local_path: Path, created_cache: Optional[set[str]] = None) -> None:
+        parent = posixpath.dirname(remote_path)
+        if parent:
+            self.ensure_dir(parent, created_cache=created_cache)
+        with Path(local_path).open("rb") as fh:
+            self.ftp.storbinary(f"STOR {remote_path}", fh, blocksize=65536)
+
+    def download_file(self, remote_path: str, local_path: Path) -> None:
+        with Path(local_path).open("wb") as fh:
+            self.ftp.retrbinary(f"RETR {remote_path}", fh.write, blocksize=65536)
+
     def delete_file(self, remote_path: str) -> None:
         try:
             self.ftp.delete(remote_path)
@@ -179,26 +229,33 @@ def relay_files(
     files_copied = 0
     dir_cache: set[str] = set()
 
-    with FtpClient(src_creds) as src_ftp, FtpClient(dst_creds) as dst_ftp:
-        files = src_ftp.walk_files(".")
+    if progress_cb:
+        progress_cb(0, 0, "Connecting to source FTP...")
+
+    with FtpClient(src_creds) as src_ftp:
+        files = src_ftp.walk_files(".", progress_cb=progress_cb, stop_event=stop_event)
         total = len(files)
-        for idx, (rel_path, _reported_size) in enumerate(files, start=1):
-            if stop_event and stop_event.is_set():
-                raise InterruptedError("File transfer stopped by user.")
+        if progress_cb:
+            progress_cb(0, total, f"Found {total} file(s); connecting to target FTP...")
 
-            data = src_ftp.download_bytes(rel_path)
-            sha256 = hashlib.sha256(data).hexdigest()
-            dst_ftp.upload_bytes(rel_path, data, created_cache=dir_cache)
+        with FtpClient(dst_creds) as dst_ftp:
+            for idx, (rel_path, _reported_size) in enumerate(files, start=1):
+                if stop_event and stop_event.is_set():
+                    raise InterruptedError("File transfer stopped by user.")
 
-            manifest[rel_path] = {"size": len(data), "sha256": sha256}
-            bytes_copied += len(data)
-            files_copied += 1
+                data = src_ftp.download_bytes(rel_path)
+                sha256 = hashlib.sha256(data).hexdigest()
+                dst_ftp.upload_bytes(rel_path, data, created_cache=dir_cache)
 
-            if is_known_config_path(rel_path) and len(data) <= _MAX_CONFIG_BYTES:
-                configs[rel_path] = data.decode("utf-8", errors="replace")
+                manifest[rel_path] = {"size": len(data), "sha256": sha256}
+                bytes_copied += len(data)
+                files_copied += 1
 
-            if progress_cb:
-                progress_cb(idx, total, f"Copied {rel_path} ({idx}/{total})")
+                if is_known_config_path(rel_path) and len(data) <= _MAX_CONFIG_BYTES:
+                    configs[rel_path] = data.decode("utf-8", errors="replace")
+
+                if progress_cb:
+                    progress_cb(idx, total, f"Copied {rel_path} ({idx}/{total})")
 
     return {
         "manifest": manifest,

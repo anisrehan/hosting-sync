@@ -268,3 +268,102 @@ async def test_orchestrator_logs_empty_exception_type(tmp_path):
     assert "ReadTimeout" in steps[0].message
     logs = store.get_logs(job_id)
     assert any("ReadTimeout" in ln["message"] for ln in logs)
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_fast_zip_transfer_and_manifest_verify(tmp_path):
+    from pathlib import Path
+
+    MockMigrationAdapter.calls = []
+    MockFtpClient.files = {
+        "wp-config.php": b"define('DB_NAME', 'wp_arp');\ndefine('DB_USER', 'wp_u1');\ndefine('DB_PASSWORD', 'RecoveredPw!');"
+    }
+
+    class ZipFtpClient(MockFtpClient):
+        def upload_file(self, remote_path, local_path):
+            MockFtpClient.files[remote_path] = Path(local_path).read_bytes()
+
+    class ZipPhpHelper(MockPhpHelper):
+        async def ping(self):
+            return {"ok": True, "has_zip": True}
+
+        async def create_zip(self):
+            return {
+                "files": 2,
+                "bytes": 250,
+                "zip_size": 120,
+                "zip_name": "_hs_bundle_abc.zip",
+                "manifest": {
+                    "index.php": {"size": 50, "sha256": "111"},
+                    "wp-config.php": {"size": 200, "sha256": "222"},
+                },
+                "configs": {
+                    "wp-config.php": "define('DB_NAME', 'wp_arp');\ndefine('DB_USER', 'wp_u1');\ndefine('DB_PASSWORD', 'RecoveredPw!');"
+                },
+            }
+
+        async def download_zip(self, dest_path, progress_cb=None, stop_event=None):
+            data = b"PK\x03\x04zipbytes"
+            Path(dest_path).write_bytes(data)
+            return len(data)
+
+        async def extract_zip(self, zip_name):
+            assert zip_name.startswith("_hs_") and zip_name.endswith(".zip")
+            return {
+                "files": 2,
+                "manifest": {
+                    "index.php": {"size": 50, "sha256": "111"},
+                    "wp-config.php": {"size": 200, "sha256": "222"},
+                },
+            }
+
+    def _forbidden_relay(*_args, **_kwargs):
+        raise AssertionError("relay_fn should not be called when fast zip transfer succeeds")
+
+    store = StateStore(db_path=tmp_path / "orch_zip.db")
+    src_id = store.create_server("Plesk", ServerAuth(panel_type="plesk", host="s7.example.com", port=8443, username="webcare", password="pw"))
+    dst_id = store.create_server("cPanel", ServerAuth(panel_type="cpanel", host="s75.example.com", port=2087, username="webcare", password="pw"))
+
+    orch = MigrationOrchestrator(
+        store=store,
+        adapter_factory=MockMigrationAdapter,
+        relay_fn=_forbidden_relay,
+        php_helper_factory=ZipPhpHelper,
+        imap_sync_fn=_fake_imap_sync,
+        imap_verify_fn=_fake_imap_verify,
+        ftp_client_factory=ZipFtpClient,
+    )
+
+    job_id = await orch.build_plan(src_id, dst_id, "arp.pk", "arp", "arp.pk", "Basic", "auto_generate")
+    orch.start_job(job_id)
+    await orch._tasks[job_id]
+
+    done_job = store.get_migration_job(job_id)
+    assert done_job.status == "ready_for_cutover"
+    assert done_job.report is not None
+    assert done_job.report.files_ok is True
+    assert done_job.report.files_checked == 2
+    assert any(k.startswith("_hs_") and k.endswith(".zip") for k in MockFtpClient.files)
+    rewritten_wp = MockFtpClient.files["wp-config.php"].decode("utf-8")
+    assert "arp_wp_arp" in rewritten_wp
+    logs = store.get_logs(job_id)
+    assert all("RecoveredPw!" not in ln["message"] for ln in logs)
+
+
+@pytest.mark.asyncio
+async def test_state_store_recover_interrupted_jobs(tmp_path):
+    store = StateStore(db_path=tmp_path / "recover.db")
+    src_id = store.create_server("Plesk", ServerAuth(panel_type="plesk", host="s7.example.com", port=8443, username="webcare", password="pw"))
+    dst_id = store.create_server("cPanel", ServerAuth(panel_type="cpanel", host="s75.example.com", port=2087, username="webcare", password="pw"))
+    orch = MigrationOrchestrator(store=store, adapter_factory=MockMigrationAdapter)
+    job_id = await orch.build_plan(src_id, dst_id, "arp.pk", "arp", "arp.pk", "Basic", "auto_generate")
+
+    store.update_migration_job_status(job_id, "running")
+    store.update_step(job_id, "transfer_files", status="running", progress_pct=25, message="Working...")
+
+    recovered = store.recover_interrupted_jobs()
+    assert recovered == 1
+    assert store.get_migration_job(job_id).status == "stopped"
+    steps = {s.step_name: s for s in store.get_steps(job_id)}
+    assert steps["transfer_files"].status == "stopped"
+    assert "server restart" in steps["transfer_files"].message.lower()
