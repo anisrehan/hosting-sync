@@ -115,6 +115,7 @@ if ($action === 'zip_create') {
     $manifest = [];
     $configs_b64 = [];
     $total_bytes = 0;
+    $added_count = 0;
     $it = new RecursiveIteratorIterator(
         new RecursiveDirectoryIterator($base, FilesystemIterator::SKIP_DOTS),
         RecursiveIteratorIterator::SELF_FIRST
@@ -131,10 +132,8 @@ if ($action === 'zip_create') {
             $sz = @filesize($full);
             if ($sz === false) $sz = 0;
             $zip->addFile($full, $rel);
-            $manifest[$rel] = [
-                'size' => $sz,
-                'sha256' => @hash_file('sha256', $full) ?: '',
-            ];
+            $added_count++;
+            $manifest[$rel] = ['size' => (int)$sz];
             $total_bytes += $sz;
             if (hs_is_known_config($rel) && $sz <= 1048576) {
                 $raw_cfg = @file_get_contents($full);
@@ -142,19 +141,29 @@ if ($action === 'zip_create') {
                     $configs_b64[$rel] = base64_encode($raw_cfg);
                 }
             }
+            if ($added_count % 2000 === 0) {
+                $zip->close();
+                if ($zip->open($zip_path) !== true) {
+                    http_response_code(500);
+                    echo json_encode(['ok' => false, 'error' => 'Failed to reopen zip archive during batch flush']);
+                    exit;
+                }
+            }
         }
     }
     $zip->close();
     $zip_size = @is_file($zip_path) ? (int)@filesize($zip_path) : 0;
+    $zip_sha256 = @is_file($zip_path) ? (string)(@hash_file('sha256', $zip_path) ?: '') : '';
     $flags = defined('JSON_INVALID_UTF8_SUBSTITUTE') ? JSON_INVALID_UTF8_SUBSTITUTE : 0;
     echo json_encode([
         'ok' => true,
         'files' => count($manifest),
         'bytes' => $total_bytes,
         'zip_size' => $zip_size,
+        'zip_sha256' => $zip_sha256,
         'zip_name' => basename($zip_path),
-        'manifest' => $manifest,
-        'configs_b64' => $configs_b64,
+        'manifest' => count($manifest) ? $manifest : new stdClass(),
+        'configs_b64' => count($configs_b64) ? $configs_b64 : new stdClass(),
     ], $flags);
     exit;
 }
@@ -188,6 +197,9 @@ if ($action === 'zip_extract') {
     $raw = file_get_contents('php://input');
     $payload = json_decode($raw, true);
     $zip_name = isset($payload['zip_name']) ? (string)$payload['zip_name'] : '';
+    $start = isset($payload['start']) ? max(0, (int)$payload['start']) : 0;
+    $limit = isset($payload['limit']) ? max(0, (int)$payload['limit']) : 0;
+    $expected_sha256 = isset($payload['expected_sha256']) ? trim((string)$payload['expected_sha256']) : '';
     if (!preg_match('/^_hs_[a-f0-9]+\.zip$/', $zip_name)) {
         http_response_code(400);
         echo json_encode(['ok' => false, 'error' => 'Invalid zip_name']);
@@ -199,53 +211,100 @@ if ($action === 'zip_extract') {
         echo json_encode(['ok' => false, 'error' => 'Uploaded zip archive not found']);
         exit;
     }
+    if ($start === 0 && $expected_sha256 !== '') {
+        $actual_sha256 = (string)(@hash_file('sha256', $zip_path) ?: '');
+        if (!hash_equals(strtolower($expected_sha256), strtolower($actual_sha256))) {
+            @unlink($zip_path);
+            http_response_code(422);
+            echo json_encode(['ok' => false, 'error' => 'Zip archive SHA-256 mismatch']);
+            exit;
+        }
+    }
     $zip = new ZipArchive();
     if ($zip->open($zip_path) !== true) {
         http_response_code(500);
         echo json_encode(['ok' => false, 'error' => 'Failed to open uploaded zip archive']);
         exit;
     }
-    for ($i = 0; $i < $zip->numFiles; $i++) {
-        $entry = $zip->getNameIndex($i);
-        $norm = str_replace('\\', '/', (string)$entry);
-        if (strpos($norm, '..') !== false || substr($norm, 0, 1) === '/') {
-            $zip->close();
-            @unlink($zip_path);
-            http_response_code(400);
-            echo json_encode(['ok' => false, 'error' => 'Unsafe path in zip archive']);
-            exit;
+    $num = (int)$zip->numFiles;
+    if ($start === 0) {
+        for ($i = 0; $i < $num; $i++) {
+            $entry = $zip->getNameIndex($i);
+            $norm = str_replace('\\', '/', (string)$entry);
+            if (strpos($norm, '..') !== false || substr($norm, 0, 1) === '/') {
+                $zip->close();
+                @unlink($zip_path);
+                http_response_code(400);
+                echo json_encode(['ok' => false, 'error' => 'Unsafe path in zip archive']);
+                exit;
+            }
         }
     }
     $base = realpath(__DIR__);
-    if ($base === false || !$zip->extractTo($base)) {
+    if ($base === false) {
         $zip->close();
         @unlink($zip_path);
         http_response_code(500);
-        echo json_encode(['ok' => false, 'error' => 'Failed to extract zip archive']);
+        echo json_encode(['ok' => false, 'error' => 'Invalid docroot']);
+        exit;
+    }
+    if ($num === 0 || $start >= $num) {
+        $zip->close();
+        @unlink($zip_path);
+        echo json_encode([
+            'ok' => true,
+            'files' => 0,
+            'extracted' => 0,
+            'next_index' => $num,
+            'total' => $num,
+            'done' => true,
+            'manifest' => new stdClass(),
+        ]);
+        exit;
+    }
+    $end = ($limit > 0) ? min($num, $start + $limit) : $num;
+    $batch_names = [];
+    for ($i = $start; $i < $end; $i++) {
+        $entry = $zip->getNameIndex($i);
+        if ($entry !== false) {
+            $batch_names[] = $entry;
+        }
+    }
+    if (count($batch_names) > 0 && !$zip->extractTo($base, $batch_names)) {
+        $zip->close();
+        @unlink($zip_path);
+        http_response_code(500);
+        echo json_encode(['ok' => false, 'error' => 'Failed to extract zip archive batch']);
         exit;
     }
     $zip->close();
-    @unlink($zip_path);
 
     $self_base = basename(__FILE__);
     $manifest = [];
-    $it = new RecursiveIteratorIterator(
-        new RecursiveDirectoryIterator($base, FilesystemIterator::SKIP_DOTS),
-        RecursiveIteratorIterator::LEAVES_ONLY
-    );
-    $base_len = strlen($base) + 1;
-    foreach ($it as $item) {
-        if ($item->isLink() || !$item->isFile()) continue;
-        $full = $item->getPathname();
-        $rel = str_replace(DIRECTORY_SEPARATOR, '/', substr($full, $base_len));
-        if ($rel === $self_base || hs_is_helper_entry($rel)) continue;
-        $manifest[$rel] = [
-            'size' => (int)(@filesize($full) ?: 0),
-            'sha256' => @hash_file('sha256', $full) ?: '',
-        ];
+    foreach ($batch_names as $entry) {
+        $norm = ltrim(str_replace('\\', '/', (string)$entry), '/');
+        if ($norm === '' || substr($norm, -1) === '/' || $norm === $self_base || hs_is_helper_entry($norm)) {
+            continue;
+        }
+        $full = $base . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $norm);
+        if (@is_file($full)) {
+            $manifest[$norm] = ['size' => (int)(@filesize($full) ?: 0)];
+        }
+    }
+    $done = ($end >= $num);
+    if ($done) {
+        @unlink($zip_path);
     }
     $flags = defined('JSON_INVALID_UTF8_SUBSTITUTE') ? JSON_INVALID_UTF8_SUBSTITUTE : 0;
-    echo json_encode(['ok' => true, 'files' => count($manifest), 'manifest' => $manifest], $flags);
+    echo json_encode([
+        'ok' => true,
+        'files' => count($manifest),
+        'extracted' => count($batch_names),
+        'next_index' => $end,
+        'total' => $num,
+        'done' => $done,
+        'manifest' => count($manifest) ? $manifest : new stdClass(),
+    ], $flags);
     exit;
 }
 
@@ -647,6 +706,7 @@ class PhpHelperClient:
             "files": int(payload.get("files") or 0),
             "bytes": int(payload.get("bytes") or 0),
             "zip_size": int(payload.get("zip_size") or 0),
+            "zip_sha256": str(payload.get("zip_sha256") or ""),
             "zip_name": str(payload.get("zip_name") or ""),
             "manifest": payload.get("manifest") or {},
             "configs": configs,
@@ -696,13 +756,33 @@ class PhpHelperClient:
                     last_exc = exc
         raise RuntimeError(f"Could not download zip from PHP helper on {self.domain}: {self._format_last_exc(last_exc)}")
 
-    async def extract_zip(self, zip_name: str) -> dict:
-        resp = await self._request("POST", "zip_extract", json_body={"zip_name": zip_name})
+    async def extract_zip(
+        self,
+        zip_name: str,
+        *,
+        start: int = 0,
+        limit: int = 0,
+        expected_sha256: str = "",
+    ) -> dict:
+        resp = await self._request(
+            "POST",
+            "zip_extract",
+            json_body={
+                "zip_name": zip_name,
+                "start": start,
+                "limit": limit,
+                "expected_sha256": expected_sha256,
+            },
+        )
         payload = resp.json()
         if not payload.get("ok"):
             raise RuntimeError(payload.get("error") or "PHP zip_extract failed.")
         return {
             "files": int(payload.get("files") or 0),
+            "extracted": int(payload.get("extracted") or 0),
+            "next_index": int(payload.get("next_index") or 0),
+            "total": int(payload.get("total") or 0),
+            "done": bool(payload.get("done", True)),
             "manifest": payload.get("manifest") or {},
         }
 

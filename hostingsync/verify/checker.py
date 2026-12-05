@@ -12,7 +12,11 @@ def verify_file_manifests(src_manifest: dict, dst_manifest: dict) -> dict:
         if not dst_info:
             mismatched.append(f"MISSING: {rel_path}")
             continue
-        if src_info.get("sha256") != dst_info.get("sha256") or src_info.get("size") != dst_info.get("size"):
+        src_sha = src_info.get("sha256")
+        dst_sha = dst_info.get("sha256")
+        if src_info.get("size") != dst_info.get("size"):
+            mismatched.append(f"MISMATCH: {rel_path}")
+        elif src_sha and dst_sha and src_sha != dst_sha:
             mismatched.append(f"MISMATCH: {rel_path}")
 
     return {

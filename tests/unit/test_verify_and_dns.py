@@ -19,6 +19,26 @@ def test_verify_file_manifests():
     assert len(res["mismatched"]) == 2
 
 
+def test_verify_file_manifests_size_only_mode():
+    src = {
+        "index.php": {"size": 100},
+        "wp-config.php": {"size": 200},
+    }
+    dst_ok = {
+        "index.php": {"size": 100},
+        "wp-config.php": {"size": 200},
+    }
+    assert verify_file_manifests(src, dst_ok) == {"ok": True, "checked": 2, "mismatched": []}
+
+    dst_size_mismatch = {
+        "index.php": {"size": 101},
+        "wp-config.php": {"size": 200},
+    }
+    res = verify_file_manifests(src, dst_size_mismatch)
+    assert res["ok"] is False
+    assert res["mismatched"] == ["MISMATCH: index.php"]
+
+
 def test_verify_databases():
     src = {"wp_vttod": {"wp_posts": {"rows": 10, "checksum": "12345"}}}
     dst_good = {"wc_wp_vttod": {"wp_posts": {"rows": 10, "checksum": "12345"}}}

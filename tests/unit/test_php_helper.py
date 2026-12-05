@@ -21,6 +21,8 @@ def test_render_php_helper_embeds_token_and_expiry():
     assert "zip_extract" in script
     assert "zip_pull" in script
     assert "zip_upload_chunk" in script
+    assert "zip_sha256" in script
+    assert "expected_sha256" in script
     assert "has_zip" in script
 
 
@@ -41,8 +43,9 @@ async def test_php_helper_client_zip_roundtrip_and_sni(tmp_path):
                     "files": 2,
                     "bytes": 120,
                     "zip_size": 80,
+                    "zip_sha256": "deadbeef1234",
                     "zip_name": "_hs_bundle_tok.zip",
-                    "manifest": {"wp-config.php": {"size": 20, "sha256": "aaa"}},
+                    "manifest": {"wp-config.php": {"size": 20}},
                     "configs_b64": {
                         "wp-config.php": base64.b64encode(b"DB_PASSWORD='secret'").decode("ascii")
                     },
@@ -54,9 +57,20 @@ async def test_php_helper_client_zip_roundtrip_and_sni(tmp_path):
         if action == "zip_extract":
             body = json.loads(request.content.decode("utf-8"))
             assert body["zip_name"] == "_hs_up_1234.zip"
+            assert body["start"] == 500
+            assert body["limit"] == 500
+            assert body["expected_sha256"] == "deadbeef1234"
             return httpx.Response(
                 200,
-                json={"ok": True, "files": 2, "manifest": {"wp-config.php": {"size": 20, "sha256": "aaa"}}},
+                json={
+                    "ok": True,
+                    "files": 1,
+                    "extracted": 1,
+                    "next_index": 501,
+                    "total": 501,
+                    "done": True,
+                    "manifest": {"wp-config.php": {"size": 20}},
+                },
             )
         return httpx.Response(404)
 
@@ -67,6 +81,7 @@ async def test_php_helper_client_zip_roundtrip_and_sni(tmp_path):
     assert (await client.ping())["has_zip"] is True
     created = await client.create_zip()
     assert created["files"] == 2
+    assert created["zip_sha256"] == "deadbeef1234"
     assert created["configs"]["wp-config.php"] == "DB_PASSWORD='secret'"
 
     dl_path = tmp_path / "bundle.zip"
@@ -74,8 +89,12 @@ async def test_php_helper_client_zip_roundtrip_and_sni(tmp_path):
     assert size == len(b"PK\x03\x04dummyzip")
     assert dl_path.read_bytes() == b"PK\x03\x04dummyzip"
 
-    ext = await client.extract_zip("_hs_up_1234.zip")
-    assert ext["files"] == 2
+    ext = await client.extract_zip(
+        "_hs_up_1234.zip", start=500, limit=500, expected_sha256="deadbeef1234"
+    )
+    assert ext["files"] == 1
+    assert ext["done"] is True
+    assert ext["next_index"] == 501
     assert seen_sni and all(s == "example.com" for s in seen_sni)
 
 

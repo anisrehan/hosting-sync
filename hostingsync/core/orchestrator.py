@@ -1,6 +1,7 @@
 """Resumable 8-step migration orchestrator with SSE event bus."""
 import asyncio
 from datetime import datetime, timezone
+import inspect
 from pathlib import Path
 import secrets
 import tempfile
@@ -27,6 +28,10 @@ from hostingsync.verify.checker import (
     verify_file_manifests,
     verify_mailboxes_imap as default_imap_verify,
 )
+
+
+class _FastZipUnavailable(RuntimeError):
+    """Raised before zip transfer begins when PHP zip helpers cannot be used."""
 
 
 def _format_exc(exc: Exception, secrets_list: list[Optional[str]]) -> str:
@@ -333,7 +338,7 @@ class MigrationOrchestrator:
                         )
                     except InterruptedError:
                         raise
-                    except Exception as zip_exc:
+                    except _FastZipUnavailable as zip_exc:
                         self._log(
                             job_id,
                             f"Fast PHP zip transfer unavailable ({_format_exc(zip_exc, all_secrets)}); falling back to streaming FTP relay.",
@@ -789,15 +794,20 @@ class MigrationOrchestrator:
         dst_deployed = False
         try:
             self._set_step(job_id, "transfer_files", progress_pct=10, message="Deploying PHP zip helpers on source and target...")
-            await self._deploy_helper(src_adapter, src_account_id, src_helper, docroot=src_docroot)
-            src_deployed = True
-            await self._deploy_helper(dst_adapter, dst_account_id, dst_helper, docroot="")
-            dst_deployed = True
+            try:
+                await self._deploy_helper(src_adapter, src_account_id, src_helper, docroot=src_docroot)
+                src_deployed = True
+                await self._deploy_helper(dst_adapter, dst_account_id, dst_helper, docroot="")
+                dst_deployed = True
 
-            src_ping = await src_helper.ping()
-            dst_ping = await dst_helper.ping()
-            if not (src_ping.get("has_zip") and dst_ping.get("has_zip")):
-                raise RuntimeError("ZipArchive unavailable on source or target PHP")
+                src_ping = await src_helper.ping()
+                dst_ping = await dst_helper.ping()
+                if not (src_ping.get("has_zip") and dst_ping.get("has_zip")):
+                    raise RuntimeError("ZipArchive unavailable on source or target PHP")
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                raise _FastZipUnavailable(_format_exc(exc, all_secrets)) from exc
 
             self._set_step(job_id, "transfer_files", progress_pct=20, message="Creating zip archive on source server...")
             zip_info = await src_helper.create_zip()
@@ -873,7 +883,41 @@ class MigrationOrchestrator:
                         await asyncio.to_thread(_upload_zip)
 
             self._set_step(job_id, "transfer_files", progress_pct=85, message="Extracting archive on target server...")
-            ext_info = await dst_helper.extract_zip(remote_zip_name)
+            extract_params = inspect.signature(dst_helper.extract_zip).parameters
+            if "start" in extract_params:
+                dst_manifest: dict = {}
+                start_idx = 0
+                batch_limit = 500
+                zip_sha256 = zip_info.get("zip_sha256", "")
+                while True:
+                    if stop_ev.is_set():
+                        raise InterruptedError("Stopped")
+                    batch = await dst_helper.extract_zip(
+                        remote_zip_name,
+                        start=start_idx,
+                        limit=batch_limit,
+                        expected_sha256=zip_sha256 if start_idx == 0 else "",
+                    )
+                    dst_manifest.update(batch.get("manifest") or {})
+                    next_idx = int(batch.get("next_index") or 0)
+                    total_entries = int(batch.get("total") or 0)
+                    if total_entries > 0:
+                        pct = 85 + int((next_idx / total_entries) * 14)
+                        self._set_step(
+                            job_id,
+                            "transfer_files",
+                            progress_pct=min(99, pct),
+                            message=f"Extracting archive: {next_idx}/{total_entries} entries...",
+                        )
+                    if batch.get("done", True):
+                        break
+                    if next_idx <= start_idx:
+                        raise RuntimeError("Zip batch extraction did not advance.")
+                    start_idx = next_idx
+            else:
+                ext_info = await dst_helper.extract_zip(remote_zip_name)
+                dst_manifest = ext_info.get("manifest", {})
+
             self._log(
                 job_id,
                 f"Fast zip transfer completed ({zip_info['files']} files, {zip_info['zip_size']} bytes compressed)",
@@ -884,7 +928,7 @@ class MigrationOrchestrator:
                 "files_copied": zip_info["files"],
                 "bytes_copied": zip_info["bytes"],
                 "manifest": zip_info.get("manifest", {}),
-                "dst_manifest": ext_info.get("manifest", {}),
+                "dst_manifest": dst_manifest,
                 "configs": zip_info.get("configs", {}),
             }
         finally:
