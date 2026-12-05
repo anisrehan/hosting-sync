@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% block title %}Migration Plan #{{ job.id }} — hosting-sync{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>Dry-Run Plan #{{ job.id }}: {{ job.source_account }} → {{ job.target_domain }}</h1>
+    <p class="subtitle">
+      {{ src_srv.name if src_srv else "" }} ({{ job.plan.source_panel | upper }})
+      → {{ dst_srv.name if dst_srv else "" }} ({{ job.plan.target_panel | upper }})
+      · Target User: <span class="mono">{{ job.target_username }}</span>
+      {% if job.target_plan %}· Plan: <strong>{{ job.target_plan }}</strong>{% endif %}
+    </p>
+  </div>
+  <div class="actions-row">
+    <a href="/migrations" class="btn">← Migrations</a>
+    <form method="post" action="/migrations/{{ job.id }}/start">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="btn btn-primary">Confirm &amp; Start Migration</button>
+    </form>
+  </div>
+</div>
+
+{% if notice %}
+<div class="alert alert-success" role="status">{{ notice }}</div>
+{% endif %}
+
+{% if job.plan.warnings %}
+<div class="alert alert-info">
+  <strong>Plan Notes &amp; Capability Checks</strong>
+  <ul style="margin:0.4rem 0 0 1.2rem;">
+    {% for w in job.plan.warnings %}
+    <li>{{ w }}</li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
+
+<div class="grid" style="margin-bottom:1rem;">
+  <div class="card">
+    <h3>Domains ({{ job.plan.source_detail.domains | length }})</h3>
+    <ul>
+      {% for d in job.plan.source_detail.domains %}
+      <li class="mono">{{ d.name }} ({{ d.role }})</li>
+      {% endfor %}
+    </ul>
+  </div>
+
+  <div class="card">
+    <h3>Databases ({{ job.plan.source_detail.databases | length }})</h3>
+    {% if not job.plan.source_detail.databases %}
+    <p class="subtitle">None discovered.</p>
+    {% else %}
+    <ul>
+      {% for db in job.plan.source_detail.databases %}
+      <li class="mono">
+        {{ db.name }} → <strong>{{ job.plan.db_name_map.get(db.name, db.name) }}</strong>
+        {% if db.users %}
+        (users: {% for u in db.users %}{{ u.username }}→{{ job.plan.db_user_map.get(u.username, u.username) }}{% if not loop.last %}, {% endif %}{% endfor %})
+        {% endif %}
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </div>
+</div>
+
+{% if job.plan.source_detail.mailboxes %}
+<form method="post" action="/migrations/{{ job.id }}/credentials" class="card">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <h2>Optional: Pre-Supply Mailbox Passwords (for IMAP Sync &amp; Exact Replication)</h2>
+  <p class="subtitle">Leave blank if you want the migration to {{ "auto-generate passwords" if job.password_policy == "auto_generate" else "pause and ask" }}.</p>
+
+  <div class="form-grid">
+    {% for mb in job.plan.source_detail.mailboxes %}
+    <div class="field">
+      <label for="mb-{{ loop.index }}">{{ mb.email }}</label>
+      <input id="mb-{{ loop.index }}" name="mb_pw_{{ mb.email }}" type="password" placeholder="{{ 'Saved' if (job.credentials_map.get('mailboxes', {}).get(mb.email, {}).get('src_password')) else 'Source password' }}">
+    </div>
+    {% endfor %}
+  </div>
+
+  <div class="field">
+    <label for="mb-csv">Or paste CSV lines (`email,password`)</label>
+    <textarea id="mb-csv" name="mailbox_csv" rows="3" class="mono" placeholder="user@domain.com,MyPassword"></textarea>
+  </div>
+
+  <button type="submit" class="btn">Save Mailbox Credentials</button>
+</form>
+{% endif %}
+{% endblock %}

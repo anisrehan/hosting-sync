@@ -1,5 +1,6 @@
 """cPanel / WHM panel adapter (WHM API 1 + UAPI + optional SSH)."""
 import re
+import secrets
 from typing import Any, Optional
 import httpx
 
@@ -13,10 +14,15 @@ from hostingsync.core.models import (
     DnsRecord,
     DomainInfo,
     ForwarderInfo,
+    FtpCredentials,
     MailboxInfo,
     ServerAuth,
 )
 from hostingsync.transport.ssh import probe_ssh
+
+
+def _priv_true(val: Any) -> bool:
+    return val in (1, "1", True, "true", "yes")
 
 
 def _parse_disk_mb(raw: Any) -> Optional[float]:
@@ -39,6 +45,14 @@ def _parse_disk_mb(raw: Any) -> Optional[float]:
     return round(val, 2)
 
 
+def _cpanel_prefixed(account_id: str, raw_name: str, max_len: int) -> str:
+    prefix = f"{account_id}_"
+    clean = re.sub(r"[^A-Za-z0-9_]", "_", raw_name)
+    if not clean.startswith(prefix):
+        clean = f"{prefix}{clean}"
+    return clean[:max_len]
+
+
 class CPanelAdapter:
     """Adapter for cPanel/WHM servers supporting WHM login, API token, and optional SSH."""
 
@@ -57,7 +71,7 @@ class CPanelAdapter:
     def _client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
             verify=self.auth.verify_ssl,
-            timeout=20.0,
+            timeout=30.0,
             transport=self._transport,
             follow_redirects=False,
         )
@@ -149,7 +163,7 @@ class CPanelAdapter:
                 priv_dict: dict[str, Any] = {}
                 try:
                     priv_data = await self._whm_call(client, base_url, headers, "myprivs")
-                    raw_privs = priv_data.get("privs")
+                    raw_privs = priv_data.get("privileges") or priv_data.get("privs")
                     if isinstance(raw_privs, list) and raw_privs:
                         priv_dict = raw_privs[0] if isinstance(raw_privs[0], dict) else {}
                     elif isinstance(raw_privs, dict):
@@ -157,7 +171,7 @@ class CPanelAdapter:
                 except Exception as exc:
                     caps.warnings.append(f"Could not query privileges: {exc}")
 
-                if priv_dict.get("all") == 1 or self.auth.username == "root":
+                if _priv_true(priv_dict.get("all")) or self.auth.username == "root":
                     caps.privilege_level = "root"
                 elif priv_dict:
                     caps.privilege_level = "reseller"
@@ -169,13 +183,15 @@ class CPanelAdapter:
                     caps.warnings.append(f"Account listing unavailable: {exc}")
 
                 caps.can_create_accounts = bool(
-                    priv_dict.get("all") == 1 or priv_dict.get("create-acct") == 1
+                    _priv_true(priv_dict.get("all")) or _priv_true(priv_dict.get("create-acct"))
                 )
                 caps.can_manage_databases = caps.panel_reachable
                 caps.can_manage_mailboxes = caps.panel_reachable
                 caps.can_manage_ftp = caps.panel_reachable
                 caps.can_read_dns = bool(
-                    priv_dict.get("all") == 1 or priv_dict.get("edit-dns") == 1 or caps.can_list_accounts
+                    _priv_true(priv_dict.get("all"))
+                    or _priv_true(priv_dict.get("edit-dns"))
+                    or caps.can_list_accounts
                 )
                 caps.can_fileman = caps.panel_reachable
         except Exception as exc:
@@ -224,6 +240,39 @@ class CPanelAdapter:
                     )
                 )
             return result
+
+    async def list_plans(self) -> list[str]:
+        async with self._client() as client:
+            base_url, headers, _ = await self._authenticate(client)
+            data = await self._whm_call(client, base_url, headers, "listpkgs")
+            pkgs = data.get("pkg") or []
+            return [str(p["name"]) for p in pkgs if isinstance(p, dict) and p.get("name")]
+
+    async def get_server_ip(self) -> str:
+        import ipaddress
+
+        async with self._client() as client:
+            base_url, headers, _ = await self._authenticate(client)
+            shared_ip = ""
+            try:
+                data = await self._whm_call(client, base_url, headers, "get_shared_ip")
+                if data.get("ip"):
+                    shared_ip = str(data["ip"])
+                    if not ipaddress.ip_address(shared_ip).is_private:
+                        return shared_ip
+            except Exception:
+                pass
+            try:
+                accts = await self._whm_call(client, base_url, headers, "listaccts")
+                for acct in accts.get("acct") or []:
+                    if isinstance(acct, dict) and acct.get("ip"):
+                        acct_ip = str(acct["ip"])
+                        if not ipaddress.ip_address(acct_ip).is_private:
+                            return acct_ip
+                        shared_ip = shared_ip or acct_ip
+            except Exception:
+                pass
+            return shared_ip
 
     async def describe_account(self, identifier: str) -> AccountDetail:
         async with self._client() as client:
@@ -436,3 +485,186 @@ class CPanelAdapter:
                 dns_records=dns_records,
                 notes=notes,
             )
+
+    # ------------------------------------------------------------------
+    # Write-side provisioning methods
+    # ------------------------------------------------------------------
+    async def create_account(
+        self,
+        username: str,
+        domain: str,
+        password: str,
+        plan: str,
+        email: str = "",
+    ) -> dict:
+        async with self._client() as client:
+            base_url, headers, _ = await self._authenticate(client)
+            try:
+                existing = await self._whm_call(
+                    client, base_url, headers, "accountsummary", {"user": username}
+                )
+                if existing.get("acct"):
+                    return {"created": False, "existing": True, "username": username}
+            except Exception:
+                pass
+
+            params: dict[str, Any] = {
+                "username": username,
+                "domain": domain,
+                "password": password,
+            }
+            if plan:
+                params["plan"] = plan
+            if email:
+                params["contactemail"] = email
+
+            await self._whm_call(client, base_url, headers, "createacct", params)
+            return {"created": True, "existing": False, "username": username}
+
+    async def create_database(self, account_id: str, db_name: str) -> str:
+        target_db = _cpanel_prefixed(account_id, db_name, 63)
+        async with self._client() as client:
+            base_url, headers, _ = await self._authenticate(client)
+            try:
+                await self._uapi_call(
+                    client, base_url, headers, account_id,
+                    "Mysql", "create_database", {"name": target_db},
+                )
+            except Exception as exc:
+                if "already exists" not in str(exc).lower():
+                    raise
+        return target_db
+
+    async def create_db_user(self, account_id: str, db_user: str, password: str) -> str:
+        target_user = _cpanel_prefixed(account_id, db_user, 32)
+        async with self._client() as client:
+            base_url, headers, _ = await self._authenticate(client)
+            try:
+                await self._uapi_call(
+                    client, base_url, headers, account_id,
+                    "Mysql", "create_user", {"name": target_user, "password": password},
+                )
+            except Exception as exc:
+                if "already exists" not in str(exc).lower():
+                    raise
+                await self._uapi_call(
+                    client, base_url, headers, account_id,
+                    "Mysql", "set_password", {"user": target_user, "password": password},
+                )
+        return target_user
+
+    async def grant_db_user(
+        self,
+        account_id: str,
+        db_name: str,
+        db_user: str,
+        privileges: list[str],
+    ) -> None:
+        if not privileges or any(p.upper() in ("ALL", "ALL PRIVILEGES") for p in privileges):
+            priv_str = "ALL PRIVILEGES"
+        else:
+            priv_str = ",".join(privileges)
+        async with self._client() as client:
+            base_url, headers, _ = await self._authenticate(client)
+            await self._uapi_call(
+                client, base_url, headers, account_id,
+                "Mysql", "set_privileges_on_database",
+                {"user": db_user, "database": db_name, "privileges": priv_str},
+            )
+
+    async def create_mailbox(
+        self,
+        account_id: str,
+        email_addr: str,
+        password: str = "",
+        password_hash: str = "",
+        quota_mb: Optional[int] = None,
+    ) -> None:
+        local, domain = email_addr.split("@", 1)
+        params: dict[str, Any] = {
+            "email": local,
+            "domain": domain,
+            "quota": str(quota_mb if quota_mb is not None else 0),
+        }
+        if password_hash:
+            params["password_hash"] = password_hash
+        else:
+            params["password"] = password
+
+        async with self._client() as client:
+            base_url, headers, _ = await self._authenticate(client)
+            try:
+                await self._uapi_call(
+                    client, base_url, headers, account_id,
+                    "Email", "add_pop", params,
+                )
+            except Exception as exc:
+                if "already exists" not in str(exc).lower():
+                    raise
+
+    async def create_forwarder(self, account_id: str, source: str, destination: str) -> None:
+        local, domain = source.split("@", 1)
+        async with self._client() as client:
+            base_url, headers, _ = await self._authenticate(client)
+            try:
+                await self._uapi_call(
+                    client, base_url, headers, account_id,
+                    "Email", "add_forwarder",
+                    {"domain": domain, "email": local, "fwdopt": "fwd", "fwdemail": destination},
+                )
+            except Exception as exc:
+                if "already exists" not in str(exc).lower():
+                    raise
+
+    async def create_temp_ftp(
+        self, account_id: str, domain: str = "", docroot: str = ""
+    ) -> FtpCredentials:
+        suffix = f"hs{secrets.token_hex(4)}"
+        pwd = secrets.token_urlsafe(18)
+        homedir = docroot or "public_html"
+        async with self._client() as client:
+            base_url, headers, _ = await self._authenticate(client)
+            target_domain = domain
+            if not target_domain:
+                sum_data = await self._whm_call(
+                    client, base_url, headers, "accountsummary", {"user": account_id}
+                )
+                accts = sum_data.get("acct") or []
+                target_domain = str(accts[0].get("domain") or "") if accts else ""
+
+            params: dict[str, Any] = {
+                "user": suffix,
+                "pass": pwd,
+                "homedir": homedir,
+                "quota": "0",
+            }
+            if target_domain:
+                params["domain"] = target_domain
+            await self._uapi_call(
+                client, base_url, headers, account_id, "Ftp", "add_ftp", params
+            )
+            full_user = f"{suffix}@{target_domain}" if target_domain else suffix
+            return FtpCredentials(
+                host=self.auth.host,
+                port=21,
+                username=full_user,
+                password=pwd,
+                root_path=homedir,
+                use_tls=True,
+                temporary=True,
+            )
+
+    async def delete_temp_ftp(
+        self, account_id: str, ftp_user: str, domain: str = ""
+    ) -> None:
+        user_part, dom_part = ftp_user.split("@", 1) if "@" in ftp_user else (ftp_user, domain)
+        async with self._client() as client:
+            base_url, headers, _ = await self._authenticate(client)
+            try:
+                await self._uapi_call(
+                    client, base_url, headers, account_id,
+                    "Ftp", "delete_ftp",
+                    {"user": user_part, "domain": dom_part, "destroy": "0"},
+                )
+            except Exception:
+                pass

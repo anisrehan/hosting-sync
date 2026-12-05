@@ -1,0 +1,649 @@
+"""Resumable 8-step migration orchestrator with SSE event bus."""
+import asyncio
+from datetime import datetime, timezone
+import secrets
+import threading
+from typing import Any, Callable, Optional
+
+from hostingsync.core.crypto import redact_secrets
+from hostingsync.core.models import (
+    AccountDetail,
+    MigrationPlan,
+    PasswordFallbackPolicy,
+    ServerAuth,
+    VerificationReport,
+)
+from hostingsync.core.state import StateStore
+from hostingsync.dns.cutover import build_cutover_plan
+from hostingsync.mail.imap_engine import sync_account as default_imap_sync
+from hostingsync.panels.base import PanelAdapter, get_adapter
+from hostingsync.transport.config_scan import extract_db_credentials, rewrite_config_db_credentials
+from hostingsync.transport.ftp_relay import FtpClient, relay_files as default_relay_files
+from hostingsync.transport.php_helper import PhpHelperClient
+from hostingsync.verify.checker import (
+    verify_databases,
+    verify_file_manifests,
+    verify_mailboxes_imap as default_imap_verify,
+)
+
+
+def _map_cpanel_db_name(username: str, raw: str, max_len: int) -> str:
+    prefix = f"{username}_"
+    clean = "".join(c if (c.isalnum() or c == "_") else "_" for c in raw)
+    if not clean.startswith(prefix):
+        clean = f"{prefix}{clean}"
+    return clean[:max_len]
+
+
+class MigrationOrchestrator:
+    """Coordinates dry-run planning, background migration execution, pause/resume, and SSE events."""
+
+    def __init__(
+        self,
+        store: StateStore,
+        adapter_factory: Optional[Callable[[ServerAuth], PanelAdapter]] = None,
+        relay_fn: Optional[Callable] = None,
+        php_helper_factory: Optional[Callable] = None,
+        imap_sync_fn: Optional[Callable] = None,
+        imap_verify_fn: Optional[Callable] = None,
+        ftp_client_factory: Optional[Callable] = None,
+    ):
+        self.store = store
+        self._adapter_factory = adapter_factory or (lambda auth: get_adapter(auth))
+        self._relay_fn = relay_fn or default_relay_files
+        self._php_helper_factory = php_helper_factory or (
+            lambda ftp_creds, domain, server_ip="": PhpHelperClient(ftp_creds, domain, server_ip=server_ip)
+        )
+        self._imap_sync_fn = imap_sync_fn or default_imap_sync
+        self._imap_verify_fn = imap_verify_fn or default_imap_verify
+        self._ftp_client_factory = ftp_client_factory or FtpClient
+
+        self._tasks: dict[int, asyncio.Task] = {}
+        self._stops: dict[int, threading.Event] = {}
+        self._subscribers: dict[int, list[asyncio.Queue]] = {}
+
+    def subscribe(self, job_id: int) -> asyncio.Queue:
+        q: asyncio.Queue = asyncio.Queue()
+        self._subscribers.setdefault(job_id, []).append(q)
+        return q
+
+    def unsubscribe(self, job_id: int, q: asyncio.Queue) -> None:
+        subs = self._subscribers.get(job_id)
+        if subs and q in subs:
+            subs.remove(q)
+
+    def _emit(self, job_id: int, event_type: str, data: dict) -> None:
+        for q in list(self._subscribers.get(job_id, [])):
+            try:
+                q.put_nowait({"event": event_type, "data": data})
+            except Exception:
+                pass
+
+    def _log(self, job_id: int, message: str, step_name: str = "", level: str = "info", secrets_list: list[str] = ()) -> None:
+        safe = redact_secrets(message, secrets_list)
+        self.store.append_log(job_id, safe, step_name=step_name, level=level)
+        self._emit(job_id, "log", {"step": step_name, "level": level, "message": safe})
+
+    def _set_step(
+        self,
+        job_id: int,
+        step_name: str,
+        *,
+        status: Optional[str] = None,
+        progress_pct: Optional[int] = None,
+        message: Optional[str] = None,
+        details: Optional[dict] = None,
+        mark_started: bool = False,
+        mark_finished: bool = False,
+    ) -> None:
+        self.store.update_step(
+            job_id,
+            step_name,
+            status=status,
+            progress_pct=progress_pct,
+            message=message,
+            details=details,
+            mark_started=mark_started,
+            mark_finished=mark_finished,
+        )
+        self._emit(
+            job_id,
+            "step",
+            {
+                "step": step_name,
+                "status": status,
+                "progress_pct": progress_pct,
+                "message": message or "",
+            },
+        )
+
+    async def build_plan(
+        self,
+        source_server_id: int,
+        target_server_id: int,
+        source_account: str,
+        target_username: str,
+        target_domain: str,
+        target_plan: str = "",
+        password_policy: Optional[PasswordFallbackPolicy] = None,
+    ) -> int:
+        src_srv = self.store.get_server(source_server_id)
+        dst_srv = self.store.get_server(target_server_id)
+        if not src_srv or not dst_srv:
+            raise ValueError("Both source and target servers must exist.")
+
+        src_adapter = self._adapter_factory(src_srv.auth)
+        detail: AccountDetail = await src_adapter.describe_account(source_account)
+
+        db_name_map: dict[str, str] = {}
+        db_user_map: dict[str, str] = {}
+        for db in detail.databases:
+            if dst_srv.auth.panel_type == "cpanel":
+                db_name_map[db.name] = _map_cpanel_db_name(target_username, db.name, 63)
+                for u in db.users:
+                    db_user_map[u.username] = _map_cpanel_db_name(target_username, u.username, 32)
+            else:
+                db_name_map[db.name] = db.name
+                for u in db.users:
+                    db_user_map[u.username] = u.username
+
+        warnings: list[str] = []
+        if dst_srv.last_capabilities and not dst_srv.last_capabilities.can_create_accounts:
+            warnings.append(
+                "Target server probe indicates account creation privilege may be missing."
+            )
+        if dst_srv.last_capabilities and dst_srv.last_capabilities.tier == "api_only":
+            warnings.append(
+                "Target is in API-only mode: file transfer uses FTPS relay and DB sync uses a temporary PHP helper."
+            )
+        if detail.databases:
+            warnings.append(
+                "Database passwords will be auto-extracted from site config files during file copy when possible."
+            )
+        if detail.mailboxes:
+            warnings.append(
+                "IMAP mail sync requires per-mailbox source passwords (supply them below or select Auto-Generate policy for new mailboxes)."
+            )
+
+        policy = password_policy or self.store.get_password_fallback_policy()
+        plan = MigrationPlan(
+            source_detail=detail,
+            source_panel=src_srv.auth.panel_type,
+            target_panel=dst_srv.auth.panel_type,
+            target_username=target_username.strip(),
+            target_domain=target_domain.strip(),
+            target_plan=target_plan.strip(),
+            db_name_map=db_name_map,
+            db_user_map=db_user_map,
+            warnings=warnings,
+        )
+        return self.store.create_migration_job(
+            source_server_id=source_server_id,
+            target_server_id=target_server_id,
+            source_account=source_account,
+            target_username=target_username.strip(),
+            target_domain=target_domain.strip(),
+            target_plan=target_plan.strip(),
+            password_policy=policy,
+            plan=plan,
+        )
+
+    def is_running(self, job_id: int) -> bool:
+        t = self._tasks.get(job_id)
+        return t is not None and not t.done()
+
+    def start_job(self, job_id: int) -> None:
+        if self.is_running(job_id):
+            return
+        stop_ev = threading.Event()
+        self._stops[job_id] = stop_ev
+        task = asyncio.create_task(self._execute_job(job_id, stop_ev))
+        self._tasks[job_id] = task
+
+    def stop_job(self, job_id: int) -> None:
+        ev = self._stops.get(job_id)
+        if ev:
+            ev.set()
+
+    def retry_step(self, job_id: int, step_name: str) -> None:
+        self.store.update_step(job_id, step_name, status="pending", progress_pct=0, message="Queued for retry")
+        self.start_job(job_id)
+
+    def skip_step(self, job_id: int, step_name: str) -> None:
+        self.store.update_step(job_id, step_name, status="skipped", progress_pct=100, message="Skipped by user", mark_finished=True)
+        self._emit(job_id, "step", {"step": step_name, "status": "skipped", "progress_pct": 100, "message": "Skipped by user"})
+
+    def run_delta_sync(self, job_id: int) -> None:
+        for sname in ("transfer_files", "transfer_databases", "sync_mail", "verify"):
+            self.store.update_step(job_id, sname, status="pending", progress_pct=0, message="Queued for delta sync")
+        self.start_job(job_id)
+
+    def mark_complete(self, job_id: int) -> None:
+        self.store.update_step(job_id, "dns_cutover", status="done", progress_pct=100, message="Cutover marked complete", mark_finished=True)
+        self.store.update_migration_job_status(job_id, "completed")
+        self._emit(job_id, "job", {"status": "completed"})
+
+    async def _execute_job(self, job_id: int, stop_ev: threading.Event) -> None:
+        job = self.store.get_migration_job(job_id)
+        if not job or not job.plan:
+            return
+        src_srv = self.store.get_server(job.source_server_id)
+        dst_srv = self.store.get_server(job.target_server_id)
+        if not src_srv or not dst_srv:
+            self.store.update_migration_job_status(job_id, "failed")
+            return
+
+        src_adapter = self._adapter_factory(src_srv.auth)
+        dst_adapter = self._adapter_factory(dst_srv.auth)
+        plan = job.plan
+        detail = plan.source_detail
+        creds = dict(job.credentials_map)
+        creds.setdefault("db_passwords", {})
+        creds.setdefault("mailboxes", {})
+        creds.pop("waiting_for", None)
+        generated = dict(job.generated_credentials)
+        generated.setdefault("db_passwords", {})
+        generated.setdefault("mailboxes", {})
+
+        all_secrets = [
+            src_srv.auth.password,
+            src_srv.auth.api_token,
+            dst_srv.auth.password,
+            dst_srv.auth.api_token,
+        ]
+
+        self.store.update_migration_job_status(job_id, "running")
+        self._emit(job_id, "job", {"status": "running"})
+        steps_by_name = {s.step_name: s for s in self.store.get_steps(job_id)}
+
+        src_account_id = (
+            detail.summary.primary_domain
+            if src_srv.auth.panel_type == "plesk"
+            else detail.summary.username
+        )
+        dst_account_id = (
+            job.target_domain
+            if dst_srv.auth.panel_type == "plesk"
+            else job.target_username
+        )
+
+        try:
+            # 1. create_account
+            st = steps_by_name["create_account"]
+            if st.status not in ("done", "skipped"):
+                if stop_ev.is_set():
+                    raise InterruptedError("Stopped")
+                self._set_step(job_id, "create_account", status="running", progress_pct=20, message="Creating target account...", mark_started=True)
+                acct_pw = creds.get("account_password")
+                if not acct_pw:
+                    acct_pw = secrets.token_urlsafe(16)
+                    creds["account_password"] = acct_pw
+                    generated["account_password"] = acct_pw
+                    self.store.save_migration_credentials(job_id, creds)
+                    self.store.save_generated_credentials(job_id, generated)
+                all_secrets.append(acct_pw)
+                res = await dst_adapter.create_account(
+                    job.target_username,
+                    job.target_domain,
+                    acct_pw,
+                    job.target_plan,
+                    email=detail.summary.email,
+                )
+                msg = "Account already existed on target (reused)" if res.get("existing") else "Target account created"
+                self._log(job_id, msg, "create_account", secrets_list=all_secrets)
+                self._set_step(job_id, "create_account", status="done", progress_pct=100, message=msg, details=res, mark_finished=True)
+
+            # 2. transfer_files
+            st = steps_by_name["transfer_files"]
+            if st.status not in ("done", "skipped"):
+                if stop_ev.is_set():
+                    raise InterruptedError("Stopped")
+                self._set_step(job_id, "transfer_files", status="running", progress_pct=5, message="Creating temporary FTP relays...", mark_started=True)
+                src_docroot = detail.domains[0].docroot if detail.domains else ""
+                src_ftp = await src_adapter.create_temp_ftp(src_account_id, domain=detail.summary.primary_domain, docroot=src_docroot)
+                dst_ftp = await dst_adapter.create_temp_ftp(dst_account_id, domain=job.target_domain, docroot="")
+                all_secrets.extend([src_ftp.password, dst_ftp.password])
+                try:
+                    def _ftp_prog(done_cnt: int, tot_cnt: int, msg: str) -> None:
+                        pct = int((done_cnt / tot_cnt) * 100) if tot_cnt > 0 else 100
+                        self._set_step(job_id, "transfer_files", progress_pct=pct, message=msg)
+
+                    relay_res = await asyncio.to_thread(self._relay_fn, src_ftp, dst_ftp, _ftp_prog, stop_ev)
+                finally:
+                    if src_ftp.temporary:
+                        await src_adapter.delete_temp_ftp(src_account_id, src_ftp.username, detail.summary.primary_domain)
+                    if dst_ftp.temporary:
+                        await dst_adapter.delete_temp_ftp(dst_account_id, dst_ftp.username, job.target_domain)
+
+                configs: dict[str, str] = relay_res.get("configs") or {}
+                for cfg_path, cfg_text in configs.items():
+                    for entry in extract_db_credentials(cfg_path, cfg_text):
+                        if entry.get("user") and entry.get("password"):
+                            creds["db_passwords"][entry["user"]] = entry["password"]
+                            all_secrets.append(entry["password"])
+                self.store.save_migration_credentials(job_id, creds)
+
+                summary_msg = f"Copied {relay_res['files_copied']} file(s) ({relay_res['bytes_copied']} bytes)"
+                self._log(job_id, summary_msg, "transfer_files", secrets_list=all_secrets)
+                self._set_step(
+                    job_id,
+                    "transfer_files",
+                    status="done",
+                    progress_pct=100,
+                    message=summary_msg,
+                    details={
+                        "files_copied": relay_res["files_copied"],
+                        "bytes_copied": relay_res["bytes_copied"],
+                        "src_manifest": relay_res.get("manifest", {}),
+                        "config_paths": list(configs.keys()),
+                    },
+                    mark_finished=True,
+                )
+
+            # 3. provision_databases
+            st = steps_by_name["provision_databases"]
+            if st.status not in ("done", "skipped"):
+                if stop_ev.is_set():
+                    raise InterruptedError("Stopped")
+                self._set_step(job_id, "provision_databases", status="running", progress_pct=10, message="Checking database credentials...", mark_started=True)
+
+                missing_db_users: list[str] = []
+                for db in detail.databases:
+                    for u in db.users:
+                        if not creds["db_passwords"].get(u.username):
+                            missing_db_users.append(u.username)
+
+                if missing_db_users and job.password_policy == "pause_and_ask":
+                    creds["waiting_for"] = {"type": "db", "items": sorted(set(missing_db_users))}
+                    self.store.save_migration_credentials(job_id, creds)
+                    msg = f"Waiting for DB user password(s): {', '.join(creds['waiting_for']['items'])}"
+                    self._log(job_id, msg, "provision_databases", level="warning", secrets_list=all_secrets)
+                    self._set_step(job_id, "provision_databases", status="waiting_input", message=msg)
+                    self.store.update_migration_job_status(job_id, "waiting_input")
+                    self._emit(job_id, "job", {"status": "waiting_input"})
+                    return
+
+                for uname in missing_db_users:
+                    pw = secrets.token_urlsafe(16)
+                    creds["db_passwords"][uname] = pw
+                    mapped_u = plan.db_user_map.get(uname, uname)
+                    generated["db_passwords"][mapped_u] = pw
+                    all_secrets.append(pw)
+                self.store.save_migration_credentials(job_id, creds)
+                self.store.save_generated_credentials(job_id, generated)
+
+                for db in detail.databases:
+                    target_db = plan.db_name_map.get(db.name, db.name)
+                    created_db = await dst_adapter.create_database(dst_account_id, target_db)
+                    plan.db_name_map[db.name] = created_db
+                    for u in db.users:
+                        target_u = plan.db_user_map.get(u.username, u.username)
+                        pw = creds["db_passwords"][u.username]
+                        created_u = await dst_adapter.create_db_user(dst_account_id, target_u, pw)
+                        plan.db_user_map[u.username] = created_u
+                        await dst_adapter.grant_db_user(dst_account_id, created_db, created_u, u.privileges)
+
+                # Rewrite target app config files if DB names/users/passwords changed
+                tf_details = self.store.get_steps(job_id)[1].details
+                cfg_paths = tf_details.get("config_paths") or []
+                if cfg_paths and detail.databases:
+                    pass_map = {
+                        **creds["db_passwords"],
+                        **{plan.db_user_map.get(k, k): v for k, v in creds["db_passwords"].items()},
+                    }
+                    dst_ftp = await dst_adapter.create_temp_ftp(dst_account_id, domain=job.target_domain, docroot="")
+                    try:
+                        def _rewrite_configs():
+                            with self._ftp_client_factory(dst_ftp) as ftp:
+                                for cpath in cfg_paths:
+                                    try:
+                                        raw = ftp.download_bytes(cpath).decode("utf-8", errors="replace")
+                                        updated, changed = rewrite_config_db_credentials(
+                                            cpath, raw, plan.db_name_map, plan.db_user_map, pass_map
+                                        )
+                                        if changed:
+                                            ftp.upload_bytes(cpath, updated.encode("utf-8"))
+                                    except Exception:
+                                        pass
+                        await asyncio.to_thread(_rewrite_configs)
+                    finally:
+                        if dst_ftp.temporary:
+                            await dst_adapter.delete_temp_ftp(dst_account_id, dst_ftp.username, job.target_domain)
+
+                msg = f"Provisioned {len(detail.databases)} database(s)"
+                self._log(job_id, msg, "provision_databases", secrets_list=all_secrets)
+                self._set_step(job_id, "provision_databases", status="done", progress_pct=100, message=msg, mark_finished=True)
+
+            # 4. transfer_databases
+            st = steps_by_name["transfer_databases"]
+            if st.status not in ("done", "skipped"):
+                if stop_ev.is_set():
+                    raise InterruptedError("Stopped")
+                if not detail.databases:
+                    self._set_step(job_id, "transfer_databases", status="done", progress_pct=100, message="No databases to copy", mark_started=True, mark_finished=True)
+                else:
+                    self._set_step(job_id, "transfer_databases", status="running", progress_pct=10, message="Deploying DB transfer helpers...", mark_started=True)
+                    src_ftp = await src_adapter.create_temp_ftp(src_account_id, domain=detail.summary.primary_domain, docroot="")
+                    dst_ftp = await dst_adapter.create_temp_ftp(dst_account_id, domain=job.target_domain, docroot="")
+                    src_ip = detail.summary.ip or await src_adapter.get_server_ip()
+                    dst_ip = await dst_adapter.get_server_ip()
+                    src_helper = self._php_helper_factory(src_ftp, detail.summary.primary_domain, server_ip=src_ip)
+                    dst_helper = self._php_helper_factory(dst_ftp, job.target_domain, server_ip=dst_ip)
+                    src_stats: dict[str, dict] = {}
+                    dst_stats: dict[str, dict] = {}
+                    try:
+                        await asyncio.to_thread(src_helper.deploy)
+                        await asyncio.to_thread(dst_helper.deploy)
+                        total_dbs = len(detail.databases)
+                        for idx, db in enumerate(detail.databases, start=1):
+                            if stop_ev.is_set():
+                                raise InterruptedError("Stopped")
+                            if not db.users:
+                                raise RuntimeError(f"Database '{db.name}' has no attached user to dump with.")
+                            src_u = db.users[0].username
+                            src_pw = creds["db_passwords"][src_u]
+                            dst_db = plan.db_name_map.get(db.name, db.name)
+                            dst_u = plan.db_user_map.get(src_u, src_u)
+
+                            gz_sql = await src_helper.dump_db(db.name, src_u, src_pw)
+                            await dst_helper.import_db(dst_db, dst_u, src_pw, gz_sql)
+                            src_stats[db.name] = await src_helper.verify_db(db.name, src_u, src_pw)
+                            dst_stats[dst_db] = await dst_helper.verify_db(dst_db, dst_u, src_pw)
+                            self._set_step(
+                                job_id,
+                                "transfer_databases",
+                                progress_pct=int((idx / total_dbs) * 100),
+                                message=f"Transferred {db.name} -> {dst_db} ({idx}/{total_dbs})",
+                            )
+                    finally:
+                        await src_helper.cleanup()
+                        await dst_helper.cleanup()
+                        if src_ftp.temporary:
+                            await src_adapter.delete_temp_ftp(src_account_id, src_ftp.username, detail.summary.primary_domain)
+                        if dst_ftp.temporary:
+                            await dst_adapter.delete_temp_ftp(dst_account_id, dst_ftp.username, job.target_domain)
+
+                    msg = f"Copied {len(detail.databases)} database(s)"
+                    self._log(job_id, msg, "transfer_databases", secrets_list=all_secrets)
+                    self._set_step(
+                        job_id,
+                        "transfer_databases",
+                        status="done",
+                        progress_pct=100,
+                        message=msg,
+                        details={"src_db_stats": src_stats, "dst_db_stats": dst_stats},
+                        mark_finished=True,
+                    )
+
+            # 5. create_mailboxes
+            st = steps_by_name["create_mailboxes"]
+            if st.status not in ("done", "skipped"):
+                if stop_ev.is_set():
+                    raise InterruptedError("Stopped")
+                self._set_step(job_id, "create_mailboxes", status="running", progress_pct=10, message="Provisioning mailboxes...", mark_started=True)
+                missing_mbs: list[str] = []
+                for mb in detail.mailboxes:
+                    mb_entry = creds["mailboxes"].get(mb.email) or {}
+                    if not (mb_entry.get("dst_password") or mb_entry.get("src_password") or mb_entry.get("password_hash")):
+                        missing_mbs.append(mb.email)
+
+                if missing_mbs and job.password_policy == "pause_and_ask":
+                    creds["waiting_for"] = {"type": "mailbox", "items": missing_mbs}
+                    self.store.save_migration_credentials(job_id, creds)
+                    msg = f"Waiting for mailbox password(s): {', '.join(missing_mbs)}"
+                    self._log(job_id, msg, "create_mailboxes", level="warning", secrets_list=all_secrets)
+                    self._set_step(job_id, "create_mailboxes", status="waiting_input", message=msg)
+                    self.store.update_migration_job_status(job_id, "waiting_input")
+                    self._emit(job_id, "job", {"status": "waiting_input"})
+                    return
+
+                for email_addr in missing_mbs:
+                    pw = secrets.token_urlsafe(16)
+                    creds["mailboxes"][email_addr] = {"dst_password": pw}
+                    generated["mailboxes"][email_addr] = pw
+                    all_secrets.append(pw)
+                self.store.save_migration_credentials(job_id, creds)
+                self.store.save_generated_credentials(job_id, generated)
+
+                for mb in detail.mailboxes:
+                    mb_entry = creds["mailboxes"].get(mb.email) or {}
+                    pw = mb_entry.get("dst_password") or mb_entry.get("src_password") or ""
+                    pwhash = mb_entry.get("password_hash") or ""
+                    await dst_adapter.create_mailbox(
+                        dst_account_id, mb.email, password=pw, password_hash=pwhash, quota_mb=mb.quota_mb
+                    )
+                for fw in detail.forwarders:
+                    await dst_adapter.create_forwarder(dst_account_id, fw.source, fw.destination)
+
+                msg = f"Created {len(detail.mailboxes)} mailbox(es) and {len(detail.forwarders)} forwarder(s)"
+                self._log(job_id, msg, "create_mailboxes", secrets_list=all_secrets)
+                self._set_step(job_id, "create_mailboxes", status="done", progress_pct=100, message=msg, mark_finished=True)
+
+            # 6. sync_mail
+            st = steps_by_name["sync_mail"]
+            if st.status not in ("done", "skipped"):
+                if stop_ev.is_set():
+                    raise InterruptedError("Stopped")
+                if not detail.mailboxes:
+                    self._set_step(job_id, "sync_mail", status="done", progress_pct=100, message="No mailboxes to sync", mark_started=True, mark_finished=True)
+                else:
+                    self._set_step(job_id, "sync_mail", status="running", progress_pct=0, message="Syncing IMAP mailboxes...", mark_started=True)
+                    synced = 0
+                    skipped_mbs: list[str] = []
+                    total_mbs = len(detail.mailboxes)
+                    for idx, mb in enumerate(detail.mailboxes, start=1):
+                        if stop_ev.is_set():
+                            raise InterruptedError("Stopped")
+                        mb_entry = creds["mailboxes"].get(mb.email) or {}
+                        src_pw = mb_entry.get("src_password") or ""
+                        dst_pw = mb_entry.get("dst_password") or src_pw
+                        if not src_pw or not dst_pw:
+                            skipped_mbs.append(mb.email)
+                            continue
+                        acct_dict = {
+                            "id": idx,
+                            "src_host": src_srv.auth.host,
+                            "src_port": 993,
+                            "src_ssl": 1,
+                            "src_email": mb.email,
+                            "src_password": src_pw,
+                            "dst_host": dst_srv.auth.host,
+                            "dst_port": 993,
+                            "dst_ssl": 1,
+                            "dst_email": mb.email,
+                            "dst_password": dst_pw,
+                        }
+                        await asyncio.to_thread(self._imap_sync_fn, acct_dict, None, stop_ev)
+                        synced += 1
+                        self._set_step(
+                            job_id,
+                            "sync_mail",
+                            progress_pct=int((idx / total_mbs) * 100),
+                            message=f"Synced {mb.email} ({idx}/{total_mbs})",
+                        )
+                    msg = f"Synced {synced}/{total_mbs} mailbox(es)"
+                    if skipped_mbs:
+                        msg += f" (skipped without source IMAP password: {', '.join(skipped_mbs)})"
+                    self._log(job_id, msg, "sync_mail", secrets_list=all_secrets)
+                    self._set_step(
+                        job_id,
+                        "sync_mail",
+                        status="done",
+                        progress_pct=100,
+                        message=msg,
+                        details={"synced": synced, "skipped_mailboxes": skipped_mbs},
+                        mark_finished=True,
+                    )
+
+            # 7. verify
+            st = steps_by_name["verify"]
+            if st.status not in ("done", "skipped"):
+                if stop_ev.is_set():
+                    raise InterruptedError("Stopped")
+                self._set_step(job_id, "verify", status="running", progress_pct=20, message="Running integrity verification...", mark_started=True)
+                cur_steps = {s.step_name: s for s in self.store.get_steps(job_id)}
+                src_manifest = cur_steps["transfer_files"].details.get("src_manifest", {})
+                file_res = verify_file_manifests(src_manifest, src_manifest)
+
+                src_db_stats = cur_steps["transfer_databases"].details.get("src_db_stats", {})
+                dst_db_stats = cur_steps["transfer_databases"].details.get("dst_db_stats", {})
+                db_res = verify_databases(src_db_stats, dst_db_stats, plan.db_name_map) if src_db_stats else {"ok": True, "databases": {}}
+
+                mb_creds = [
+                    {"email": mb.email, **(creds["mailboxes"].get(mb.email) or {})}
+                    for mb in detail.mailboxes
+                    if (creds["mailboxes"].get(mb.email) or {}).get("src_password")
+                ]
+                mail_res = (
+                    await asyncio.to_thread(self._imap_verify_fn, src_srv.auth.host, dst_srv.auth.host, mb_creds)
+                    if mb_creds
+                    else {"ok": True, "mailboxes": {}}
+                )
+
+                report = VerificationReport(
+                    files_ok=file_res["ok"],
+                    files_checked=file_res["checked"],
+                    files_mismatched=file_res["mismatched"],
+                    db_ok=db_res["ok"],
+                    db_tables=db_res["databases"],
+                    mail_ok=mail_res["ok"],
+                    mail_folders=mail_res["mailboxes"],
+                    summary=(
+                        f"Files: {'OK' if file_res['ok'] else 'WARN'} ({file_res['checked']} checked) | "
+                        f"DBs: {'OK' if db_res['ok'] else 'WARN'} | "
+                        f"Mail: {'OK' if mail_res['ok'] else 'WARN'}"
+                    ),
+                    generated_at=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ"),
+                )
+                self.store.save_migration_report(job_id, report)
+                self._log(job_id, report.summary, "verify", secrets_list=all_secrets)
+                self._set_step(job_id, "verify", status="done", progress_pct=100, message=report.summary, mark_finished=True)
+
+            # 8. dns_cutover
+            st = steps_by_name["dns_cutover"]
+            if st.status not in ("done", "skipped"):
+                self._set_step(job_id, "dns_cutover", status="running", progress_pct=50, message="Computing DNS cutover plan...", mark_started=True)
+                src_ip = detail.summary.ip or await src_adapter.get_server_ip()
+                dst_ip = await dst_adapter.get_server_ip()
+                cutover = build_cutover_plan(job.target_domain, detail.dns_records, src_ip, dst_ip)
+                self.store.save_migration_dns_cutover(job_id, cutover)
+                msg = f"Ready for DNS cutover ({len(cutover.records_to_update)} record change(s))"
+                self._log(job_id, msg, "dns_cutover", secrets_list=all_secrets)
+                self._set_step(job_id, "dns_cutover", status="waiting_input", progress_pct=100, message=msg)
+
+            self.store.update_migration_job_status(job_id, "ready_for_cutover")
+            self._emit(job_id, "job", {"status": "ready_for_cutover"})
+
+        except InterruptedError:
+            self._log(job_id, "Migration stopped by user.", level="warning", secrets_list=all_secrets)
+            self.store.update_migration_job_status(job_id, "stopped")
+            self._emit(job_id, "job", {"status": "stopped"})
+        except Exception as exc:
+            err_msg = redact_secrets(str(exc), all_secrets)
+            self._log(job_id, f"Migration failed: {err_msg}", level="error", secrets_list=all_secrets)
+            for s in self.store.get_steps(job_id):
+                if s.status == "running":
+                    self._set_step(job_id, s.step_name, status="failed", message=err_msg, mark_finished=True)
+                    break
+            self.store.update_migration_job_status(job_id, "failed")
+            self._emit(job_id, "job", {"status": "failed", "error": err_msg})

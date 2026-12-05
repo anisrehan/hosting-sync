@@ -1,5 +1,5 @@
 """Canonical data models for hosting-sync."""
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field
 
 PanelType = Literal["cpanel", "plesk"]
@@ -116,5 +116,79 @@ class ServerRecord(BaseModel):
     auth: ServerAuth
     last_capabilities: Optional[Capabilities] = None
     last_probed_at: Optional[str] = None
+    created_at: str = ""
+    updated_at: str = ""
+
+
+class FtpCredentials(BaseModel):
+    host: str
+    port: int = 21
+    username: str
+    password: str
+    root_path: str = ""
+    use_tls: bool = True
+    temporary: bool = False
+
+
+class MigrationPlan(BaseModel):
+    source_detail: AccountDetail
+    source_panel: PanelType
+    target_panel: PanelType
+    target_username: str
+    target_domain: str
+    target_plan: str = ""
+    db_name_map: dict[str, str] = Field(default_factory=dict)
+    db_user_map: dict[str, str] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class VerificationReport(BaseModel):
+    files_ok: bool = False
+    files_checked: int = 0
+    files_mismatched: list[str] = Field(default_factory=list)
+    db_ok: bool = False
+    db_tables: dict[str, Any] = Field(default_factory=dict)
+    mail_ok: bool = False
+    mail_folders: dict[str, Any] = Field(default_factory=dict)
+    summary: str = ""
+    generated_at: str = ""
+
+
+class DnsCutoverPlan(BaseModel):
+    domain: str
+    source_ip: str = ""
+    target_ip: str = ""
+    records_to_update: list[dict[str, Any]] = Field(default_factory=list)
+    target_nameservers: list[str] = Field(default_factory=list)
+
+
+class MigrationStepRecord(BaseModel):
+    id: int
+    job_id: int
+    step_name: str
+    step_order: int
+    status: str = "pending"
+    progress_pct: int = 0
+    message: str = ""
+    details: dict[str, Any] = Field(default_factory=dict)
+    started_at: Optional[str] = None
+    finished_at: Optional[str] = None
+
+
+class MigrationJobRecord(BaseModel):
+    id: int
+    source_server_id: int
+    target_server_id: int
+    source_account: str
+    target_username: str
+    target_domain: str
+    target_plan: str = ""
+    password_policy: PasswordFallbackPolicy = "pause_and_ask"
+    status: str = "planned"
+    plan: Optional[MigrationPlan] = None
+    credentials_map: dict[str, Any] = Field(default_factory=dict)
+    generated_credentials: dict[str, Any] = Field(default_factory=dict)
+    report: Optional[VerificationReport] = None
+    dns_cutover: Optional[DnsCutoverPlan] = None
     created_at: str = ""
     updated_at: str = ""

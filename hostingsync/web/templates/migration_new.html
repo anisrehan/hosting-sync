@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+{% block title %}New Migration — hosting-sync{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>New Migration (Dry-Run Plan)</h1>
+    <p class="subtitle">Select source and target servers to inspect the account and build a migration plan without writing anything yet.</p>
+  </div>
+  <a href="/migrations" class="btn">← Back to Migrations</a>
+</div>
+
+{% if error %}
+<div class="alert alert-error" role="alert">{{ error }}</div>
+{% endif %}
+
+{% if servers | length < 2 %}
+<div class="alert alert-info">You need at least two configured server profiles (or source &amp; target) before starting a migration. <a href="/servers">Configure Servers</a></div>
+{% else %}
+<form method="post" action="/migrations/new" class="card" style="max-width: 720px;">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+  <div class="form-grid">
+    <div class="field">
+      <label for="mig-src-server">Source Server</label>
+      <select id="mig-src-server" name="source_server_id" required>
+        {% for s in servers %}
+        <option value="{{ s.id }}">{{ s.name }} ({{ s.auth.panel_type | upper }})</option>
+        {% endfor %}
+      </select>
+    </div>
+
+    <div class="field">
+      <label for="mig-src-account">Source Account / Subscription</label>
+      <select id="mig-src-account" name="source_account" required>
+        <option value="">Select source server first...</option>
+      </select>
+    </div>
+  </div>
+
+  <div class="form-grid">
+    <div class="field">
+      <label for="mig-dst-server">Target Server</label>
+      <select id="mig-dst-server" name="target_server_id" required>
+        {% for s in servers %}
+        <option value="{{ s.id }}" {% if loop.index == 2 %}selected{% endif %}>{{ s.name }} ({{ s.auth.panel_type | upper }})</option>
+        {% endfor %}
+      </select>
+    </div>
+
+    <div class="field">
+      <label for="mig-dst-plan">Target Package / Service Plan</label>
+      <select id="mig-dst-plan" name="target_plan">
+        <option value="">(Default)</option>
+      </select>
+    </div>
+  </div>
+
+  <div class="form-grid">
+    <div class="field">
+      <label for="mig-target-user">Target Username</label>
+      <span class="hint">cPanel max 16 lowercase letters/digits</span>
+      <input id="mig-target-user" name="target_username" type="text" required pattern="[a-z0-9]{1,16}">
+      <div class="error-msg">Use 1–16 lowercase alphanumeric characters.</div>
+    </div>
+
+    <div class="field">
+      <label for="mig-target-domain">Target Primary Domain</label>
+      <input id="mig-target-domain" name="target_domain" type="text" required>
+    </div>
+  </div>
+
+  <div class="field">
+    <label for="mig-policy">Password Fallback Policy (when password isn't recoverable)</label>
+    <select id="mig-policy" name="password_policy">
+      <option value="pause_and_ask" {% if policy == "pause_and_ask" %}selected{% endif %}>
+        Pause and ask user (recommended for multi-user accounts)
+      </option>
+      <option value="auto_generate" {% if policy == "auto_generate" %}selected{% endif %}>
+        Auto-generate strong passwords &amp; show in report (best for single-owner moves)
+      </option>
+    </select>
+  </div>
+
+  <button type="submit" class="btn btn-primary">Build Dry-Run Plan →</button>
+</form>
+{% endif %}
+{% endblock %}

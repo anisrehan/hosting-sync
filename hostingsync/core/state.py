@@ -8,15 +8,31 @@ from hostingsync.core.auth import hash_password, verify_password
 from hostingsync.core.crypto import CryptoBox, get_data_dir
 from hostingsync.core.models import (
     Capabilities,
+    DnsCutoverPlan,
+    MigrationJobRecord,
+    MigrationPlan,
+    MigrationStepRecord,
     PasswordFallbackPolicy,
     ServerAuth,
     ServerRecord,
     SshConfig,
+    VerificationReport,
 )
 
 DEFAULT_SETTINGS = {
     "password_fallback_policy": "pause_and_ask",
 }
+
+MIGRATION_STEP_NAMES = [
+    "create_account",
+    "transfer_files",
+    "provision_databases",
+    "transfer_databases",
+    "create_mailboxes",
+    "sync_mail",
+    "verify",
+    "dns_cutover",
+]
 
 
 class StateStore:
@@ -78,6 +94,48 @@ class StateStore:
                     last_probed_at        TIMESTAMP,
                     created_at            TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     updated_at            TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+
+                CREATE TABLE IF NOT EXISTS migration_jobs (
+                    id                        INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_server_id          INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+                    target_server_id          INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+                    source_account            TEXT NOT NULL,
+                    target_username           TEXT NOT NULL,
+                    target_domain             TEXT NOT NULL,
+                    target_plan               TEXT NOT NULL DEFAULT '',
+                    password_policy           TEXT NOT NULL DEFAULT 'pause_and_ask',
+                    status                    TEXT NOT NULL DEFAULT 'planned',
+                    plan_json                 TEXT,
+                    credentials_enc           TEXT NOT NULL DEFAULT '',
+                    generated_credentials_enc TEXT NOT NULL DEFAULT '',
+                    report_json               TEXT,
+                    dns_cutover_json          TEXT,
+                    created_at                TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at                TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+
+                CREATE TABLE IF NOT EXISTS migration_steps (
+                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id       INTEGER NOT NULL REFERENCES migration_jobs(id) ON DELETE CASCADE,
+                    step_name    TEXT NOT NULL,
+                    step_order   INTEGER NOT NULL,
+                    status       TEXT NOT NULL DEFAULT 'pending',
+                    progress_pct INTEGER NOT NULL DEFAULT 0,
+                    message      TEXT NOT NULL DEFAULT '',
+                    details_json TEXT NOT NULL DEFAULT '{}',
+                    started_at   TIMESTAMP,
+                    finished_at  TIMESTAMP,
+                    UNIQUE(job_id, step_name)
+                );
+
+                CREATE TABLE IF NOT EXISTS migration_logs (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id     INTEGER NOT NULL REFERENCES migration_jobs(id) ON DELETE CASCADE,
+                    step_name  TEXT NOT NULL DEFAULT '',
+                    level      TEXT NOT NULL DEFAULT 'info',
+                    message    TEXT NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
                 """
             )
@@ -288,3 +346,247 @@ class StateStore:
                 (caps.model_dump_json(), server_id),
             )
             conn.commit()
+
+    # ------------------------------------------------------------------
+    # Migration Jobs, Steps & Logs
+    # ------------------------------------------------------------------
+    def _decrypt_json_dict(self, enc_val: str) -> dict:
+        if not enc_val:
+            return {}
+        raw = self.crypto.decrypt(enc_val)
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _encrypt_json_dict(self, payload: dict) -> str:
+        if not payload:
+            return ""
+        return self.crypto.encrypt(json.dumps(payload))
+
+    def _row_to_job(self, row: sqlite3.Row) -> MigrationJobRecord:
+        plan = None
+        if row["plan_json"]:
+            try:
+                plan = MigrationPlan.model_validate_json(row["plan_json"])
+            except Exception:
+                plan = None
+        report = None
+        if row["report_json"]:
+            try:
+                report = VerificationReport.model_validate_json(row["report_json"])
+            except Exception:
+                report = None
+        dns_cut = None
+        if row["dns_cutover_json"]:
+            try:
+                dns_cut = DnsCutoverPlan.model_validate_json(row["dns_cutover_json"])
+            except Exception:
+                dns_cut = None
+        policy: PasswordFallbackPolicy = (
+            "auto_generate" if row["password_policy"] == "auto_generate" else "pause_and_ask"
+        )
+        return MigrationJobRecord(
+            id=int(row["id"]),
+            source_server_id=int(row["source_server_id"]),
+            target_server_id=int(row["target_server_id"]),
+            source_account=row["source_account"],
+            target_username=row["target_username"],
+            target_domain=row["target_domain"],
+            target_plan=row["target_plan"] or "",
+            password_policy=policy,
+            status=row["status"],
+            plan=plan,
+            credentials_map=self._decrypt_json_dict(row["credentials_enc"]),
+            generated_credentials=self._decrypt_json_dict(row["generated_credentials_enc"]),
+            report=report,
+            dns_cutover=dns_cut,
+            created_at=str(row["created_at"] or ""),
+            updated_at=str(row["updated_at"] or ""),
+        )
+
+    def create_migration_job(
+        self,
+        source_server_id: int,
+        target_server_id: int,
+        source_account: str,
+        target_username: str,
+        target_domain: str,
+        target_plan: str,
+        password_policy: PasswordFallbackPolicy,
+        plan: MigrationPlan,
+    ) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO migration_jobs (
+                    source_server_id, target_server_id, source_account,
+                    target_username, target_domain, target_plan,
+                    password_policy, status, plan_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'planned', ?)
+                """,
+                (
+                    source_server_id,
+                    target_server_id,
+                    source_account,
+                    target_username,
+                    target_domain,
+                    target_plan,
+                    password_policy,
+                    plan.model_dump_json(),
+                ),
+            )
+            job_id = int(cur.lastrowid)
+            for idx, sname in enumerate(MIGRATION_STEP_NAMES):
+                conn.execute(
+                    """
+                    INSERT INTO migration_steps (job_id, step_name, step_order, status)
+                    VALUES (?, ?, ?, 'pending')
+                    """,
+                    (job_id, sname, idx),
+                )
+            conn.commit()
+            return job_id
+
+    def get_migration_job(self, job_id: int) -> Optional[MigrationJobRecord]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM migration_jobs WHERE id = ?", (job_id,)).fetchone()
+        return self._row_to_job(row) if row else None
+
+    def list_migration_jobs(self) -> list[MigrationJobRecord]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM migration_jobs ORDER BY id DESC").fetchall()
+        return [self._row_to_job(r) for r in rows]
+
+    def update_migration_job_status(self, job_id: int, status_val: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE migration_jobs SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (status_val, job_id),
+            )
+            conn.commit()
+
+    def save_migration_credentials(self, job_id: int, creds: dict) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE migration_jobs SET credentials_enc = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (self._encrypt_json_dict(creds), job_id),
+            )
+            conn.commit()
+
+    def save_generated_credentials(self, job_id: int, generated: dict) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE migration_jobs SET generated_credentials_enc = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (self._encrypt_json_dict(generated), job_id),
+            )
+            conn.commit()
+
+    def save_migration_report(self, job_id: int, report: VerificationReport) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE migration_jobs SET report_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (report.model_dump_json(), job_id),
+            )
+            conn.commit()
+
+    def save_migration_dns_cutover(self, job_id: int, cutover: DnsCutoverPlan) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE migration_jobs SET dns_cutover_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (cutover.model_dump_json(), job_id),
+            )
+            conn.commit()
+
+    def delete_migration_job(self, job_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM migration_jobs WHERE id = ?", (job_id,))
+            conn.commit()
+
+    def get_steps(self, job_id: int) -> list[MigrationStepRecord]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM migration_steps WHERE job_id = ? ORDER BY step_order",
+                (job_id,),
+            ).fetchall()
+        out: list[MigrationStepRecord] = []
+        for r in rows:
+            try:
+                details = json.loads(r["details_json"] or "{}")
+            except Exception:
+                details = {}
+            out.append(
+                MigrationStepRecord(
+                    id=int(r["id"]),
+                    job_id=int(r["job_id"]),
+                    step_name=r["step_name"],
+                    step_order=int(r["step_order"]),
+                    status=r["status"],
+                    progress_pct=int(r["progress_pct"] or 0),
+                    message=r["message"] or "",
+                    details=details if isinstance(details, dict) else {},
+                    started_at=r["started_at"],
+                    finished_at=r["finished_at"],
+                )
+            )
+        return out
+
+    def update_step(
+        self,
+        job_id: int,
+        step_name: str,
+        *,
+        status: Optional[str] = None,
+        progress_pct: Optional[int] = None,
+        message: Optional[str] = None,
+        details: Optional[dict] = None,
+        mark_started: bool = False,
+        mark_finished: bool = False,
+    ) -> None:
+        sets: list[str] = []
+        vals: list = []
+        if status is not None:
+            sets.append("status = ?")
+            vals.append(status)
+        if progress_pct is not None:
+            sets.append("progress_pct = ?")
+            vals.append(int(progress_pct))
+        if message is not None:
+            sets.append("message = ?")
+            vals.append(message)
+        if details is not None:
+            sets.append("details_json = ?")
+            vals.append(json.dumps(details))
+        if mark_started:
+            sets.append("started_at = CURRENT_TIMESTAMP")
+        if mark_finished:
+            sets.append("finished_at = CURRENT_TIMESTAMP")
+        if not sets:
+            return
+        vals.extend([job_id, step_name])
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE migration_steps SET {', '.join(sets)} WHERE job_id = ? AND step_name = ?",
+                tuple(vals),
+            )
+            conn.commit()
+
+    def append_log(self, job_id: int, message: str, step_name: str = "", level: str = "info") -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO migration_logs (job_id, step_name, level, message) VALUES (?, ?, ?, ?)",
+                (job_id, step_name, level, message),
+            )
+            conn.commit()
+
+    def get_logs(self, job_id: int, after_id: int = 0) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, step_name, level, message, created_at FROM migration_logs "
+                "WHERE job_id = ? AND id > ? ORDER BY id ASC",
+                (job_id, after_id),
+            ).fetchall()
+        return [dict(r) for r in rows]

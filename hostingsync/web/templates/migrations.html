@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block title %}Migrations — hosting-sync{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>Migrations</h1>
+    <p class="subtitle">Plan, run, verify, and cut over hosting accounts between cPanel and Plesk.</p>
+  </div>
+  <a href="/migrations/new" class="btn btn-primary">+ New Migration</a>
+</div>
+
+{% if notice %}
+<div class="alert alert-success" role="status">{{ notice }}</div>
+{% endif %}
+
+{% if not jobs %}
+<div class="card">
+  <p>No migration jobs yet. Click <strong>+ New Migration</strong> to build a dry-run migration plan.</p>
+</div>
+{% else %}
+<div tabindex="0" role="region" aria-labelledby="mig-list-cap" class="table-wrapper">
+  <table>
+    <caption id="mig-list-cap">{{ jobs | length }} migration job(s)</caption>
+    <thead>
+      <tr>
+        <th scope="col">ID</th>
+        <th scope="col">Source</th>
+        <th scope="col">Target</th>
+        <th scope="col">Status</th>
+        <th scope="col">Policy</th>
+        <th scope="col">Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for j in jobs %}
+      {% set src = servers_by_id.get(j.source_server_id) %}
+      {% set dst = servers_by_id.get(j.target_server_id) %}
+      <tr>
+        <td class="mono">#{{ j.id }}</td>
+        <td>
+          <strong>{{ j.source_account }}</strong>
+          <div class="subtitle">{{ src.name if src else j.source_server_id }}</div>
+        </td>
+        <td>
+          <strong class="mono">{{ j.target_domain }}</strong> ({{ j.target_username }})
+          <div class="subtitle">{{ dst.name if dst else j.target_server_id }}</div>
+        </td>
+        <td><span class="badge badge-{{ j.status }}">{{ j.status }}</span></td>
+        <td>{{ j.password_policy }}</td>
+        <td>
+          <div class="actions-row">
+            {% if j.status == "planned" %}
+            <a href="/migrations/{{ j.id }}/plan" class="btn btn-sm btn-primary">Review Plan</a>
+            {% else %}
+            <a href="/migrations/{{ j.id }}" class="btn btn-sm btn-primary">Open Runner</a>
+            {% endif %}
+            <form method="post" action="/migrations/{{ j.id }}/delete">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit" class="btn btn-sm btn-danger">Delete</button>
+            </form>
+          </div>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+{% endblock %}

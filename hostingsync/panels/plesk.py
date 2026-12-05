@@ -1,5 +1,6 @@
 """Plesk REST API v2 + XML API panel adapter (Basic Auth / API key + CLI wrapper + optional SSH)."""
 import re
+import secrets
 from typing import Any, Optional
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape
@@ -15,6 +16,7 @@ from hostingsync.core.models import (
     DnsRecord,
     DomainInfo,
     ForwarderInfo,
+    FtpCredentials,
     MailboxInfo,
     ServerAuth,
 )
@@ -84,6 +86,7 @@ class PleskAdapter:
     def __init__(self, auth: ServerAuth, transport: Optional[httpx.AsyncBaseTransport] = None):
         self.auth = auth
         self._transport = transport
+        self._pending_db_passwords: dict[tuple[str, str], str] = {}
 
     def _secrets(self) -> list[str]:
         return [
@@ -724,3 +727,368 @@ class PleskAdapter:
                 dns_records=dns_records,
                 notes=notes,
             )
+
+    # ------------------------------------------------------------------
+    # Write-side provisioning methods
+    # ------------------------------------------------------------------
+    async def _xml_call_checked(self, client: httpx.AsyncClient, packet_inner: str) -> ET.Element:
+        payload = f'<?xml version="1.0" encoding="UTF-8"?><packet>{packet_inner}</packet>'
+        resp = await client.post(
+            self._xml_url(),
+            headers=self._xml_headers(),
+            content=payload.encode("utf-8"),
+        )
+        self._raise_for_api_error(resp)
+        root = ET.fromstring(resp.text)
+        if root.findtext("./system/status") == "error":
+            errtext = root.findtext("./system/errtext") or "Plesk XML system error"
+            raise RuntimeError(redact_secrets(errtext, self._secrets()))
+        for result in root.findall(".//result"):
+            if result.findtext("status") == "error":
+                errtext = result.findtext("errtext") or "Plesk XML operation failed"
+                raise RuntimeError(redact_secrets(errtext, self._secrets()))
+        return root
+
+    async def _find_webspace(
+        self, client: httpx.AsyncClient, account_id: str
+    ) -> tuple[str, str, ET.Element]:
+        esc = xml_escape(account_id)
+        ws_root = await self._xml_call(
+            client,
+            f"<webspace><get><filter><name>{esc}</name></filter>"
+            "<dataset><gen_info/><hosting/></dataset></get></webspace>",
+        )
+        if ws_root is not None:
+            for r in ws_root.findall("./webspace/get/result"):
+                if r.findtext("status") == "ok":
+                    ws_id = (r.findtext("id") or "").strip()
+                    dname = (r.findtext("data/gen_info/name") or account_id).strip()
+                    if ws_id:
+                        return ws_id, dname, r
+        cust_root = await self._xml_call(
+            client,
+            f"<customer><get><filter><login>{esc}</login></filter><dataset><gen_info/></dataset></get></customer>",
+        )
+        if cust_root is not None:
+            c_res = cust_root.find("./customer/get/result")
+            if c_res is not None and c_res.findtext("status") == "ok":
+                cid = (c_res.findtext("id") or "").strip()
+                if cid:
+                    ws2 = await self._xml_call(
+                        client,
+                        f"<webspace><get><filter><owner-id>{xml_escape(cid)}</owner-id></filter>"
+                        "<dataset><gen_info/><hosting/></dataset></get></webspace>",
+                    )
+                    if ws2 is not None:
+                        for r in ws2.findall("./webspace/get/result"):
+                            if r.findtext("status") == "ok":
+                                ws_id = (r.findtext("id") or "").strip()
+                                dname = (r.findtext("data/gen_info/name") or account_id).strip()
+                                if ws_id:
+                                    return ws_id, dname, r
+        raise RuntimeError(f"Plesk webspace '{account_id}' not found.")
+
+    async def list_plans(self) -> list[str]:
+        async with self._client() as client:
+            root = await self._xml_call(
+                client, "<service-plan><get><filter/></get></service-plan>"
+            )
+            plans: list[str] = []
+            if root is not None:
+                for res in root.findall("./service-plan/get/result"):
+                    if res.findtext("status") == "ok":
+                        pname = (res.findtext("name") or "").strip()
+                        if pname:
+                            plans.append(pname)
+            return plans
+
+    async def get_server_ip(self) -> str:
+        async with self._client() as client:
+            root = await self._xml_call(client, "<ip><get/></ip>")
+            if root is not None:
+                for el in root.findall(".//ip_address"):
+                    val = (el.text or "").strip()
+                    if val:
+                        return val
+        accts = await self.list_accounts()
+        for acct in accts:
+            if acct.ip:
+                return acct.ip
+        return ""
+
+    async def create_account(
+        self,
+        username: str,
+        domain: str,
+        password: str,
+        plan: str,
+        email: str = "",
+    ) -> dict:
+        async with self._client() as client:
+            existing = await self._xml_call(
+                client,
+                f"<webspace><get><filter><name>{xml_escape(domain)}</name></filter>"
+                "<dataset><gen_info/></dataset></get></webspace>",
+            )
+            if existing is not None:
+                for r in existing.findall("./webspace/get/result"):
+                    if r.findtext("status") == "ok":
+                        return {"created": False, "existing": True, "domain": domain}
+
+            cust_check = await self._xml_call(
+                client,
+                f"<customer><get><filter><login>{xml_escape(username)}</login></filter>"
+                "<dataset><gen_info/></dataset></get></customer>",
+            )
+            cust_exists = (
+                cust_check is not None
+                and any(r.findtext("status") == "ok" for r in cust_check.findall("./customer/get/result"))
+            )
+            if not cust_exists:
+                contact_email = email or f"admin@{domain}"
+                await self._xml_call_checked(
+                    client,
+                    "<customer><add><gen_info>"
+                    f"<cname>{xml_escape(username)}</cname>"
+                    f"<pname>{xml_escape(username)}</pname>"
+                    f"<login>{xml_escape(username)}</login>"
+                    f"<passwd>{xml_escape(password)}</passwd>"
+                    f"<email>{xml_escape(contact_email)}</email>"
+                    "</gen_info></add></customer>",
+                )
+
+            ip_addr = await self.get_server_ip()
+            ip_xml = f"<ip_address>{xml_escape(ip_addr)}</ip_address>" if ip_addr else ""
+            plan_xml = f"<plan-name>{xml_escape(plan)}</plan-name>" if plan else ""
+            ftp_login = f"{re.sub(r'[^a-zA-Z0-9]', '', username)[:8]}_{secrets.token_hex(3)}"
+            await self._xml_call_checked(
+                client,
+                "<webspace><add><gen_info>"
+                f"<name>{xml_escape(domain)}</name>"
+                f"<owner-login>{xml_escape(username)}</owner-login>"
+                "<htype>vrt_hst</htype>"
+                f"{ip_xml}"
+                "<status>0</status>"
+                "</gen_info>"
+                "<hosting><vrt_hst>"
+                f"<property><name>ftp_login</name><value>{xml_escape(ftp_login)}</value></property>"
+                f"<property><name>ftp_password</name><value>{xml_escape(password)}</value></property>"
+                "</vrt_hst></hosting>"
+                f"{plan_xml}"
+                "</add></webspace>",
+            )
+            return {"created": True, "existing": False, "domain": domain}
+
+    async def create_database(self, account_id: str, db_name: str) -> str:
+        async with self._client() as client:
+            ws_id, _, _ = await self._find_webspace(client, account_id)
+            existing = await self._xml_call(
+                client,
+                f"<database><get-db><filter><webspace-id>{xml_escape(ws_id)}</webspace-id></filter></get-db></database>",
+            )
+            if existing is not None:
+                for res in existing.findall("./database/get-db/result"):
+                    if res.findtext("status") == "ok" and (res.findtext("name") or "").strip() == db_name:
+                        return db_name
+
+            await self._xml_call_checked(
+                client,
+                "<database><add-db>"
+                f"<webspace-id>{xml_escape(ws_id)}</webspace-id>"
+                f"<name>{xml_escape(db_name)}</name>"
+                "<type>mysql</type>"
+                "</add-db></database>",
+            )
+            return db_name
+
+    async def create_db_user(self, account_id: str, db_user: str, password: str) -> str:
+        self._pending_db_passwords[(account_id, db_user)] = password
+        async with self._client() as client:
+            ws_id, _, _ = await self._find_webspace(client, account_id)
+            db_root = await self._xml_call(
+                client,
+                f"<database><get-db><filter><webspace-id>{xml_escape(ws_id)}</webspace-id></filter></get-db></database>",
+            )
+            if db_root is not None:
+                for res in db_root.findall("./database/get-db/result"):
+                    if res.findtext("status") == "ok" and res.findtext("id"):
+                        db_id = res.findtext("id") or ""
+                        try:
+                            await self._xml_call_checked(
+                                client,
+                                "<database><add-db-user>"
+                                f"<db-id>{xml_escape(db_id)}</db-id>"
+                                f"<login>{xml_escape(db_user)}</login>"
+                                f"<password>{xml_escape(password)}</password>"
+                                "</add-db-user></database>",
+                            )
+                        except Exception as exc:
+                            if "already exists" not in str(exc).lower():
+                                raise
+                        break
+        return db_user
+
+    async def grant_db_user(
+        self,
+        account_id: str,
+        db_name: str,
+        db_user: str,
+        privileges: list[str],
+    ) -> None:
+        async with self._client() as client:
+            ws_id, _, _ = await self._find_webspace(client, account_id)
+            db_root = await self._xml_call(
+                client,
+                f"<database><get-db><filter><webspace-id>{xml_escape(ws_id)}</webspace-id></filter></get-db></database>",
+            )
+            target_db_id = ""
+            if db_root is not None:
+                for res in db_root.findall("./database/get-db/result"):
+                    if res.findtext("status") == "ok" and (res.findtext("name") or "").strip() == db_name:
+                        target_db_id = (res.findtext("id") or "").strip()
+                        break
+            if not target_db_id:
+                return
+
+            u_root = await self._xml_call(
+                client,
+                f"<database><get-db-users><filter><db-id>{xml_escape(target_db_id)}</db-id></filter></get-db-users></database>",
+            )
+            exists = False
+            if u_root is not None:
+                for u_res in u_root.findall("./database/get-db-users/result"):
+                    if u_res.findtext("status") == "ok" and (u_res.findtext("login") or "").strip() == db_user:
+                        exists = True
+                        break
+            if not exists:
+                pwd = self._pending_db_passwords.get((account_id, db_user), "")
+                if pwd:
+                    try:
+                        await self._xml_call_checked(
+                            client,
+                            "<database><add-db-user>"
+                            f"<db-id>{xml_escape(target_db_id)}</db-id>"
+                            f"<login>{xml_escape(db_user)}</login>"
+                            f"<password>{xml_escape(pwd)}</password>"
+                            "</add-db-user></database>",
+                        )
+                    except Exception as exc:
+                        if "already exists" not in str(exc).lower():
+                            raise
+
+    async def create_mailbox(
+        self,
+        account_id: str,
+        email_addr: str,
+        password: str = "",
+        password_hash: str = "",
+        quota_mb: Optional[int] = None,
+    ) -> None:
+        local, domain = email_addr.split("@", 1)
+        plain_pwd = password or secrets.token_urlsafe(16)
+        quota_bytes = str(quota_mb * 1024 * 1024) if quota_mb and quota_mb > 0 else "-1"
+        async with self._client() as client:
+            ws_id, _, _ = await self._find_webspace(client, domain or account_id)
+            try:
+                await self._xml_call_checked(
+                    client,
+                    "<mail><create><filter>"
+                    f"<site-id>{xml_escape(ws_id)}</site-id>"
+                    "<mailname>"
+                    f"<name>{xml_escape(local)}</name>"
+                    f"<mailbox><enabled>true</enabled><quota>{quota_bytes}</quota></mailbox>"
+                    f"<password><value>{xml_escape(plain_pwd)}</value><type>plain</type></password>"
+                    "</mailname>"
+                    "</filter></create></mail>",
+                )
+            except Exception as exc:
+                if "already exists" not in str(exc).lower():
+                    raise
+
+    async def create_forwarder(self, account_id: str, source: str, destination: str) -> None:
+        local, domain = source.split("@", 1)
+        async with self._client() as client:
+            ws_id, _, _ = await self._find_webspace(client, domain or account_id)
+            try:
+                await self._xml_call_checked(
+                    client,
+                    "<mail><update><set><filter>"
+                    f"<site-id>{xml_escape(ws_id)}</site-id>"
+                    "<mailname>"
+                    f"<name>{xml_escape(local)}</name>"
+                    f"<forwarding><enabled>true</enabled><address>{xml_escape(destination)}</address></forwarding>"
+                    "</mailname>"
+                    "</filter></set></update></mail>",
+                )
+            except Exception:
+                await self._xml_call_checked(
+                    client,
+                    "<mail><create><filter>"
+                    f"<site-id>{xml_escape(ws_id)}</site-id>"
+                    "<mailname>"
+                    f"<name>{xml_escape(local)}</name>"
+                    "<mailbox><enabled>false</enabled></mailbox>"
+                    f"<forwarding><enabled>true</enabled><address>{xml_escape(destination)}</address></forwarding>"
+                    "</mailname>"
+                    "</filter></create></mail>",
+                )
+
+    async def create_temp_ftp(
+        self, account_id: str, domain: str = "", docroot: str = ""
+    ) -> FtpCredentials:
+        async with self._client() as client:
+            ws_id, dname, ws_res = await self._find_webspace(client, domain or account_id)
+            ftp_user = f"hs_{secrets.token_hex(4)}"
+            ftp_pwd = secrets.token_urlsafe(18)
+            try:
+                await self._xml_call_checked(
+                    client,
+                    "<ftp-user><add>"
+                    f"<webspace-id>{xml_escape(ws_id)}</webspace-id>"
+                    f"<name>{xml_escape(ftp_user)}</name>"
+                    f"<password>{xml_escape(ftp_pwd)}</password>"
+                    "<home>/</home>"
+                    "</add></ftp-user>",
+                )
+                return FtpCredentials(
+                    host=self.auth.host,
+                    port=21,
+                    username=ftp_user,
+                    password=ftp_pwd,
+                    root_path=docroot or "/httpdocs",
+                    use_tls=True,
+                    temporary=True,
+                )
+            except Exception:
+                # Fallback to subscription's existing primary FTP credentials (non-temporary)
+                props = {
+                    (p.findtext("name") or "").strip().lower(): (p.findtext("value") or "").strip()
+                    for p in ws_res.findall(".//vrt_hst/property")
+                }
+                existing_user = props.get("ftp_login", "")
+                existing_pwd = props.get("ftp_password", "")
+                if not existing_user or not existing_pwd:
+                    raise RuntimeError(
+                        f"Could not create temporary FTP user or read primary FTP credentials for {dname}."
+                    )
+                return FtpCredentials(
+                    host=self.auth.host,
+                    port=21,
+                    username=existing_user,
+                    password=existing_pwd,
+                    root_path=docroot or "/httpdocs",
+                    use_tls=True,
+                    temporary=False,
+                )
+
+    async def delete_temp_ftp(
+        self, account_id: str, ftp_user: str, domain: str = ""
+    ) -> None:
+        async with self._client() as client:
+            try:
+                await self._xml_call(
+                    client,
+                    f"<ftp-user><del><filter><name>{xml_escape(ftp_user)}</name></filter></del></ftp-user>",
+                )
+            except Exception:
+                pass

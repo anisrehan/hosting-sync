@@ -1,11 +1,13 @@
 """FastAPI application factory and routes for hosting-sync."""
+import asyncio
+import json
 import os
 from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import quote
 
 from fastapi import FastAPI, Form, HTTPException, Request, status
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -18,7 +20,9 @@ from hostingsync.core.auth import (
     verify_session_token,
 )
 from hostingsync.core.models import ServerAuth, SshConfig
+from hostingsync.core.orchestrator import MigrationOrchestrator
 from hostingsync.core.state import StateStore
+from hostingsync.dns.cutover import check_propagation
 from hostingsync.panels.base import PanelAdapter, get_adapter
 
 _WEB_DIR = Path(__file__).resolve().parent
@@ -30,10 +34,12 @@ _SESSION_COOKIE = "hs_session"
 def create_app(
     db_path: Optional[Path] = None,
     adapter_factory: Optional[Callable[[ServerAuth], PanelAdapter]] = None,
+    orchestrator: Optional[MigrationOrchestrator] = None,
 ) -> FastAPI:
     """Create and configure the hosting-sync FastAPI web application."""
     store = StateStore(db_path=db_path)
     make_adapter = adapter_factory or (lambda auth: get_adapter(auth))
+    orch = orchestrator or MigrationOrchestrator(store=store, adapter_factory=make_adapter)
 
     # Optional headless admin bootstrap
     env_user = os.environ.get("HOSTING_SYNC_ADMIN_USER", "").strip()
@@ -45,6 +51,7 @@ def create_app(
     app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
     templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
     app.state.store = store
+    app.state.orchestrator = orch
 
     def _signing_key() -> bytes:
         return store.crypto.get_signing_key()
@@ -158,6 +165,7 @@ def create_app(
             return redir
         servers = store.list_servers()
         policy = store.get_password_fallback_policy()
+        jobs = store.list_migration_jobs()[:5]
         return _render(
             request,
             "dashboard.html",
@@ -165,6 +173,7 @@ def create_app(
                 "active_nav": "dashboard",
                 "servers": servers,
                 "policy": policy,
+                "jobs": jobs,
             },
         )
 
@@ -459,6 +468,363 @@ def create_app(
         return RedirectResponse(
             f"/settings?notice={quote('Settings saved.')}",
             status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    # ------------------------------------------------------------------
+    # Server JSON helpers for Migration Wizard
+    # ------------------------------------------------------------------
+    @app.get("/api/servers/{server_id}/accounts-json", response_class=JSONResponse)
+    async def server_accounts_json(request: Request, server_id: int):
+        session = _session_user(request)
+        if not session:
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        srv = store.get_server(server_id)
+        if not srv:
+            raise HTTPException(status_code=404, detail="Server not found.")
+        try:
+            accts = await make_adapter(srv.auth).list_accounts()
+            return JSONResponse(
+                [
+                    {
+                        "identifier": a.primary_domain if srv.auth.panel_type == "plesk" else a.username,
+                        "username": a.username,
+                        "domain": a.primary_domain,
+                        "plan": a.plan,
+                    }
+                    for a in accts
+                ]
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+
+    @app.get("/api/servers/{server_id}/plans-json", response_class=JSONResponse)
+    async def server_plans_json(request: Request, server_id: int):
+        session = _session_user(request)
+        if not session:
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        srv = store.get_server(server_id)
+        if not srv:
+            raise HTTPException(status_code=404, detail="Server not found.")
+        try:
+            plans = await make_adapter(srv.auth).list_plans()
+            return JSONResponse(plans)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+
+    # ------------------------------------------------------------------
+    # Migrations (Dry-Run Plan, Runner, Verification, DNS Cutover)
+    # ------------------------------------------------------------------
+    @app.get("/migrations", response_class=HTMLResponse)
+    async def migrations_list(request: Request, notice: str = ""):
+        redir = _auth_redirect(request)
+        if redir:
+            return redir
+        servers_by_id = {s.id: s for s in store.list_servers()}
+        jobs = store.list_migration_jobs()
+        return _render(
+            request,
+            "migrations.html",
+            {
+                "active_nav": "migrations",
+                "jobs": jobs,
+                "servers_by_id": servers_by_id,
+                "notice": notice,
+            },
+        )
+
+    @app.get("/migrations/new", response_class=HTMLResponse)
+    async def migration_new_page(request: Request, error: str = ""):
+        redir = _auth_redirect(request)
+        if redir:
+            return redir
+        servers = store.list_servers()
+        policy = store.get_password_fallback_policy()
+        return _render(
+            request,
+            "migration_new.html",
+            {
+                "active_nav": "migrations",
+                "servers": servers,
+                "policy": policy,
+                "error": error,
+            },
+        )
+
+    @app.post("/migrations/new", response_class=HTMLResponse)
+    async def migration_new_submit(
+        request: Request,
+        csrf_token: str = Form(""),
+        source_server_id: int = Form(...),
+        source_account: str = Form(...),
+        target_server_id: int = Form(...),
+        target_username: str = Form(...),
+        target_domain: str = Form(...),
+        target_plan: str = Form(""),
+        password_policy: str = Form("pause_and_ask"),
+    ):
+        session = _session_user(request)
+        if not session:
+            return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
+        _require_csrf(request, session, csrf_token)
+
+        policy_val = "auto_generate" if password_policy == "auto_generate" else "pause_and_ask"
+        try:
+            job_id = await orch.build_plan(
+                source_server_id=source_server_id,
+                target_server_id=target_server_id,
+                source_account=source_account.strip(),
+                target_username=target_username.strip(),
+                target_domain=target_domain.strip(),
+                target_plan=target_plan.strip(),
+                password_policy=policy_val,
+            )
+            return RedirectResponse(
+                f"/migrations/{job_id}/plan",
+                status_code=status.HTTP_303_SEE_OTHER,
+            )
+        except Exception as exc:
+            return _render(
+                request,
+                "migration_new.html",
+                {
+                    "active_nav": "migrations",
+                    "servers": store.list_servers(),
+                    "policy": policy_val,
+                    "error": f"Could not build migration plan: {exc}",
+                },
+                400,
+            )
+
+    @app.get("/migrations/{job_id}/plan", response_class=HTMLResponse)
+    async def migration_plan_page(request: Request, job_id: int, notice: str = ""):
+        redir = _auth_redirect(request)
+        if redir:
+            return redir
+        job = store.get_migration_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Migration job not found.")
+        src_srv = store.get_server(job.source_server_id)
+        dst_srv = store.get_server(job.target_server_id)
+        return _render(
+            request,
+            "migration_plan.html",
+            {
+                "active_nav": "migrations",
+                "job": job,
+                "src_srv": src_srv,
+                "dst_srv": dst_srv,
+                "notice": notice,
+            },
+        )
+
+    @app.post("/migrations/{job_id}/credentials")
+    async def migration_save_credentials(request: Request, job_id: int):
+        session = _session_user(request)
+        if not session:
+            return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
+        form = await request.form()
+        _require_csrf(request, session, str(form.get("csrf_token") or ""))
+
+        job = store.get_migration_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Migration job not found.")
+
+        creds = dict(job.credentials_map)
+        creds.setdefault("db_passwords", {})
+        creds.setdefault("mailboxes", {})
+
+        for k, v in form.items():
+            val = str(v)
+            if not val:
+                continue
+            if k.startswith("db_pw_"):
+                uname = k[6:]
+                creds["db_passwords"][uname] = val
+            elif k.startswith("mb_pw_"):
+                email_addr = k[6:]
+                entry = dict(creds["mailboxes"].get(email_addr) or {})
+                entry["src_password"] = val
+                entry["dst_password"] = val
+                creds["mailboxes"][email_addr] = entry
+
+        csv_text = str(form.get("mailbox_csv") or "").strip()
+        if csv_text:
+            for line in csv_text.splitlines():
+                parts = [p.strip() for p in line.split(",", 1)]
+                if len(parts) == 2 and "@" in parts[0] and parts[1]:
+                    entry = dict(creds["mailboxes"].get(parts[0]) or {})
+                    entry["src_password"] = parts[1]
+                    entry["dst_password"] = parts[1]
+                    creds["mailboxes"][parts[0]] = entry
+
+        creds.pop("waiting_for", None)
+        store.save_migration_credentials(job_id, creds)
+
+        if str(form.get("resume") or "") == "1" or job.status == "waiting_input":
+            for s in store.get_steps(job_id):
+                if s.status == "waiting_input":
+                    store.update_step(job_id, s.step_name, status="pending", message="Credentials supplied")
+            orch.start_job(job_id)
+            return RedirectResponse(f"/migrations/{job_id}", status_code=status.HTTP_303_SEE_OTHER)
+
+        return RedirectResponse(
+            f"/migrations/{job_id}/plan?notice={quote('Credentials saved.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    @app.post("/migrations/{job_id}/start")
+    async def migration_start(request: Request, job_id: int, csrf_token: str = Form("")):
+        session = _session_user(request)
+        if not session:
+            return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
+        _require_csrf(request, session, csrf_token)
+        orch.start_job(job_id)
+        return RedirectResponse(f"/migrations/{job_id}", status_code=status.HTTP_303_SEE_OTHER)
+
+    @app.post("/migrations/{job_id}/stop")
+    async def migration_stop(request: Request, job_id: int, csrf_token: str = Form("")):
+        session = _session_user(request)
+        if not session:
+            return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
+        _require_csrf(request, session, csrf_token)
+        orch.stop_job(job_id)
+        return RedirectResponse(f"/migrations/{job_id}", status_code=status.HTTP_303_SEE_OTHER)
+
+    @app.post("/migrations/{job_id}/retry/{step_name}")
+    async def migration_retry_step(request: Request, job_id: int, step_name: str, csrf_token: str = Form("")):
+        session = _session_user(request)
+        if not session:
+            return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
+        _require_csrf(request, session, csrf_token)
+        orch.retry_step(job_id, step_name)
+        return RedirectResponse(f"/migrations/{job_id}", status_code=status.HTTP_303_SEE_OTHER)
+
+    @app.post("/migrations/{job_id}/skip/{step_name}")
+    async def migration_skip_step(request: Request, job_id: int, step_name: str, csrf_token: str = Form("")):
+        session = _session_user(request)
+        if not session:
+            return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
+        _require_csrf(request, session, csrf_token)
+        orch.skip_step(job_id, step_name)
+        return RedirectResponse(f"/migrations/{job_id}", status_code=status.HTTP_303_SEE_OTHER)
+
+    @app.post("/migrations/{job_id}/delta-sync")
+    async def migration_delta_sync(request: Request, job_id: int, csrf_token: str = Form("")):
+        session = _session_user(request)
+        if not session:
+            return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
+        _require_csrf(request, session, csrf_token)
+        orch.run_delta_sync(job_id)
+        return RedirectResponse(f"/migrations/{job_id}", status_code=status.HTTP_303_SEE_OTHER)
+
+    @app.post("/migrations/{job_id}/complete")
+    async def migration_complete(request: Request, job_id: int, csrf_token: str = Form("")):
+        session = _session_user(request)
+        if not session:
+            return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
+        _require_csrf(request, session, csrf_token)
+        orch.mark_complete(job_id)
+        return RedirectResponse(f"/migrations/{job_id}", status_code=status.HTTP_303_SEE_OTHER)
+
+    @app.post("/migrations/{job_id}/delete")
+    async def migration_delete(request: Request, job_id: int, csrf_token: str = Form("")):
+        session = _session_user(request)
+        if not session:
+            return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
+        _require_csrf(request, session, csrf_token)
+        orch.stop_job(job_id)
+        store.delete_migration_job(job_id)
+        return RedirectResponse(
+            f"/migrations?notice={quote('Migration job deleted.')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
+    @app.get("/migrations/{job_id}", response_class=HTMLResponse)
+    async def migration_run_page(request: Request, job_id: int):
+        redir = _auth_redirect(request)
+        if redir:
+            return redir
+        job = store.get_migration_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Migration job not found.")
+        steps = store.get_steps(job_id)
+        logs = store.get_logs(job_id)
+        src_srv = store.get_server(job.source_server_id)
+        dst_srv = store.get_server(job.target_server_id)
+        return _render(
+            request,
+            "migration_run.html",
+            {
+                "active_nav": "migrations",
+                "job": job,
+                "steps": steps,
+                "logs": logs,
+                "src_srv": src_srv,
+                "dst_srv": dst_srv,
+            },
+        )
+
+    @app.get("/api/migrations/{job_id}/events")
+    async def migration_sse(request: Request, job_id: int):
+        session = _session_user(request)
+        if not session:
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        job = store.get_migration_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Migration job not found.")
+
+        q = orch.subscribe(job_id)
+
+        async def event_stream():
+            try:
+                cur_job = store.get_migration_job(job_id)
+                cur_steps = [s.model_dump() for s in store.get_steps(job_id)]
+                snap = json.dumps({"status": cur_job.status if cur_job else "unknown", "steps": cur_steps})
+                yield f"event: snapshot\ndata: {snap}\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        evt = await asyncio.wait_for(q.get(), timeout=15.0)
+                        yield f"event: {evt['event']}\ndata: {json.dumps(evt['data'])}\n\n"
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+            finally:
+                orch.unsubscribe(job_id, q)
+
+        return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+    @app.post("/api/migrations/{job_id}/dns-check", response_class=JSONResponse)
+    async def migration_dns_check(request: Request, job_id: int):
+        session = _session_user(request)
+        if not session:
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        _require_csrf(request, session, "")
+        job = store.get_migration_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Migration job not found.")
+        target_ip = job.dns_cutover.target_ip if job.dns_cutover else ""
+        res = await asyncio.to_thread(check_propagation, job.target_domain, target_ip)
+        return JSONResponse(res)
+
+    @app.get("/api/migrations/{job_id}/report.json", response_class=JSONResponse)
+    async def migration_report_json(request: Request, job_id: int):
+        session = _session_user(request)
+        if not session:
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        job = store.get_migration_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Migration job not found.")
+        return JSONResponse(
+            {
+                "job_id": job.id,
+                "source_account": job.source_account,
+                "target_username": job.target_username,
+                "target_domain": job.target_domain,
+                "status": job.status,
+                "report": job.report.model_dump() if job.report else None,
+                "dns_cutover": job.dns_cutover.model_dump() if job.dns_cutover else None,
+            }
         )
 
     return app

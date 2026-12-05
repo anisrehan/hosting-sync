@@ -8,7 +8,8 @@
     <p class="subtitle">Hybrid cPanel/WHM ⇄ Plesk migration workspace (Phase 0 &amp; 1: Probe &amp; Inventory)</p>
   </div>
   <div class="actions-row">
-    <a href="/servers" class="btn btn-primary">Manage Servers</a>
+    <a href="/migrations/new" class="btn btn-primary">+ New Migration</a>
+    <a href="/servers" class="btn">Manage Servers</a>
     <a href="/settings" class="btn">Policy Settings</a>
   </div>
 </div>
@@ -54,12 +55,22 @@
 </div>
 
 <div class="card">
-  <h2>Migration Pipeline Status</h2>
-  <div class="cap-list">
-    <div class="cap-item"><strong>Phase 0–1 (Active):</strong> Capability probe, encrypted server profiles, live account/DB/mail/DNS inspection</div>
-    <div class="cap-item"><strong>Phase 2 (Next):</strong> Dry-run plan review + target account, domain, DB &amp; user creation</div>
-    <div class="cap-item"><strong>Phase 3–4:</strong> Hybrid file transfer (FTPS / Fileman / SSH) &amp; DB dump/import</div>
-    <div class="cap-item"><strong>Phase 5–6:</strong> Mailbox provisioning, IMAP/Maildir sync, verification report &amp; DNS cutover</div>
+  <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.75rem;">
+    <h2 style="margin:0;">Recent Migrations</h2>
+    <a href="/migrations" class="btn btn-sm">View All</a>
   </div>
+  {% if not jobs %}
+  <p class="subtitle">No migration jobs yet. Click <strong>+ New Migration</strong> to build a dry-run plan.</p>
+  {% else %}
+  <ul style="padding-left: 1.2rem; margin: 0.4rem 0;">
+    {% for j in jobs %}
+    <li style="margin-bottom:0.45rem;">
+      <strong>{{ j.source_account }}</strong> → <span class="mono">{{ j.target_domain }}</span>
+      <span class="badge badge-neutral">{{ j.status }}</span>
+      — <a href="/migrations/{{ j.id }}">Open runner</a>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
 </div>
 {% endblock %}

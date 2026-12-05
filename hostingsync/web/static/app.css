@@ -596,3 +596,92 @@ tbody tr:hover {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.86em;
 }
+
+/* Migration Stepper & Logs */
+.stepper {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.step-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.85rem 1rem;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.step-card[data-status="running"] {
+  border-color: var(--accent);
+  background: #f5f9ff;
+}
+
+.step-card[data-status="done"] {
+  border-color: #86efac;
+}
+
+.step-card[data-status="failed"] {
+  border-color: #fca5a5;
+  background: #fff7f7;
+}
+
+.step-card[data-status="waiting_input"] {
+  border-color: #fcd34d;
+  background: #fffbeb;
+}
+
+.progress-track {
+  width: 160px;
+  height: 8px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+
+.log-box {
+  background: #0f172a;
+  color: #e2e8f0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.82rem;
+  padding: 0.85rem 1rem;
+  border-radius: 8px;
+  max-height: 280px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+}
+
+.badge-done, .badge-completed, .badge-ready_for_cutover {
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.badge-running {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.badge-waiting_input, .badge-stopped, .badge-skipped {
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+
+.badge-failed {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.badge-planned, .badge-pending {
+  background: #e2e8f0;
+  color: #334155;
+}

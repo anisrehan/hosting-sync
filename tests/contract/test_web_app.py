@@ -6,10 +6,13 @@ from hostingsync.core.models import (
     AccountSummary,
     Capabilities,
     DatabaseInfo,
+    DatabaseUser,
     DomainInfo,
+    FtpCredentials,
     MailboxInfo,
     ServerAuth,
 )
+from hostingsync.core.orchestrator import MigrationOrchestrator
 from hostingsync.web.app import create_app
 
 
@@ -39,13 +42,43 @@ class FakeAdapter:
             )
         ]
 
+    async def list_plans(self) -> list[str]:
+        return ["Default"]
+
+    async def get_server_ip(self) -> str:
+        return "192.0.2.10"
+
     async def describe_account(self, identifier: str) -> AccountDetail:
         return AccountDetail(
             summary=AccountSummary(username=identifier, primary_domain="webcare.pk", ip="192.0.2.10"),
             domains=[DomainInfo(name="webcare.pk", role="primary", docroot="/var/www/vhosts/webcare.pk/httpdocs")],
-            databases=[DatabaseInfo(name="wc_db")],
+            databases=[DatabaseInfo(name="wc_db", users=[DatabaseUser(username="wc_u", privileges=["ALL"])])],
             mailboxes=[MailboxInfo(email="rehan@webcare.pk")],
         )
+
+    async def create_account(self, username, domain, password, plan, email=""):
+        return {"created": True, "existing": False}
+
+    async def create_database(self, account_id, db_name):
+        return db_name
+
+    async def create_db_user(self, account_id, db_user, password):
+        return db_user
+
+    async def grant_db_user(self, account_id, db_name, db_user, privileges):
+        pass
+
+    async def create_mailbox(self, account_id, email_addr, password="", password_hash="", quota_mb=None):
+        pass
+
+    async def create_forwarder(self, account_id, source, destination):
+        pass
+
+    async def create_temp_ftp(self, account_id, domain="", docroot=""):
+        return FtpCredentials(host=self.auth.host, username="u", password="p", temporary=True)
+
+    async def delete_temp_ftp(self, account_id, ftp_user, domain=""):
+        pass
 
 
 def _extract_csrf(html: str) -> str:
@@ -154,3 +187,85 @@ def test_web_app_full_phase1_flow(tmp_path):
     csrf = _extract_csrf(client.get("/servers").text)
     r = client.post("/servers/1/delete", data={"csrf_token": csrf}, follow_redirects=True)
     assert "Plesk Source Updated" not in r.text
+
+
+def test_web_app_migration_plan_and_runner(tmp_path):
+    from hostingsync.core.state import StateStore
+
+    db_path = tmp_path / "mig_web.db"
+    store = StateStore(db_path=db_path)
+
+    class FakePhp:
+        def __init__(self, ftp_creds, domain, server_ip=""):
+            pass
+        def deploy(self):
+            pass
+        async def dump_db(self, db, user, password, host="localhost"):
+            return b"SQL"
+        async def import_db(self, db, user, password, gz_sql, host="localhost"):
+            return {"ok": True}
+        async def verify_db(self, db, user, password, host="localhost"):
+            return {"t1": {"rows": 1, "checksum": "1"}}
+        async def cleanup(self):
+            pass
+
+    orch = MigrationOrchestrator(
+        store=store,
+        adapter_factory=FakeAdapter,
+        relay_fn=lambda s, d, p=None, e=None: {
+            "manifest": {"index.php": {"size": 10, "sha256": "111"}},
+            "configs": {"wp-config.php": "define('DB_NAME','wc_db');define('DB_USER','wc_u');define('DB_PASSWORD','pw');"},
+            "files_copied": 1,
+            "bytes_copied": 10,
+        },
+        php_helper_factory=FakePhp,
+        imap_sync_fn=lambda a, p, e: None,
+        imap_verify_fn=lambda sh, dh, mbs: {"ok": True, "mailboxes": {}},
+    )
+    app = create_app(db_path=db_path, adapter_factory=FakeAdapter, orchestrator=orch)
+    client = TestClient(app)
+
+    client.post(
+        "/setup",
+        data={"username": "admin", "password": "SuperSecret123", "confirm_password": "SuperSecret123"},
+    )
+    csrf = _extract_csrf(client.get("/servers").text)
+    client.post(
+        "/servers",
+        data={"csrf_token": csrf, "name": "Src Plesk", "panel_type": "plesk", "host": "s7.example.com", "port": "8443", "username": "webcare", "password": "p"},
+    )
+    client.post(
+        "/servers",
+        data={"csrf_token": csrf, "name": "Dst cPanel", "panel_type": "cpanel", "host": "s75.example.com", "port": "2087", "username": "webcare", "password": "p"},
+    )
+
+    assert client.get("/api/servers/1/accounts-json").status_code == 200
+    assert client.get("/api/servers/2/plans-json").json() == ["Default"]
+
+    r = client.post(
+        "/migrations/new",
+        data={
+            "csrf_token": csrf,
+            "source_server_id": "1",
+            "source_account": "webcare.pk",
+            "target_server_id": "2",
+            "target_username": "webcare",
+            "target_domain": "webcare.pk",
+            "target_plan": "Default",
+            "password_policy": "auto_generate",
+        },
+        follow_redirects=True,
+    )
+    assert r.status_code == 200
+    assert "Dry-Run Plan #1" in r.text
+    assert "webcare_wc_db" in r.text
+
+    # Confirm & start migration
+    csrf2 = _extract_csrf(r.text)
+    run_resp = client.post("/migrations/1/start", data={"csrf_token": csrf2}, follow_redirects=True)
+    assert run_resp.status_code == 200
+    assert "Migration #1" in run_resp.text
+
+    rep = client.get("/api/migrations/1/report.json")
+    assert rep.status_code == 200
+    assert rep.json()["job_id"] == 1

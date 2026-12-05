@@ -1,0 +1,162 @@
+{% extends "base.html" %}
+{% block title %}Migration #{{ job.id }} — hosting-sync{% endblock %}
+
+{% block content %}
+<div id="migration-runner" data-job-id="{{ job.id }}">
+  <div class="page-header">
+    <div>
+      <h1>
+        Migration #{{ job.id }}: {{ job.source_account }} → {{ job.target_domain }}
+        <span id="job-status-badge" class="badge badge-{{ job.status }}">{{ job.status }}</span>
+      </h1>
+      <p class="subtitle">
+        {{ src_srv.name if src_srv else "" }} → {{ dst_srv.name if dst_srv else "" }}
+        · Target User: <span class="mono">{{ job.target_username }}</span>
+      </p>
+    </div>
+    <div class="actions-row">
+      <a href="/migrations" class="btn">← Migrations</a>
+      {% if job.status in ("planned", "stopped", "failed") %}
+      <form method="post" action="/migrations/{{ job.id }}/start">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn btn-primary">Start / Resume</button>
+      </form>
+      {% endif %}
+      {% if job.status == "running" %}
+      <form method="post" action="/migrations/{{ job.id }}/stop">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn btn-danger">Stop</button>
+      </form>
+      {% endif %}
+    </div>
+  </div>
+
+  {% if job.status == "waiting_input" and job.credentials_map.get("waiting_for") %}
+  {% set wf = job.credentials_map["waiting_for"] %}
+  <form method="post" action="/migrations/{{ job.id }}/credentials" class="card" style="margin-bottom:1rem; border-color:#f59e0b; background:#fffbeb;">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="resume" value="1">
+    <h2>Input Required to Continue ({{ wf["type"] | upper }})</h2>
+    <p class="subtitle">These passwords could not be recovered automatically under <strong>pause_and_ask</strong> policy:</p>
+    <div class="form-grid">
+      {% for item in wf["items"] %}
+      <div class="field">
+        <label for="wf-{{ loop.index }}">{{ item }}</label>
+        <input id="wf-{{ loop.index }}" name="{{ 'db_pw_' if wf['type'] == 'db' else 'mb_pw_' }}{{ item }}" type="password" required>
+      </div>
+      {% endfor %}
+    </div>
+    <button type="submit" class="btn btn-primary">Save Passwords &amp; Resume</button>
+  </form>
+  {% endif %}
+
+  <div class="stepper" style="margin-bottom:1.25rem;">
+    {% for s in steps %}
+    <div class="step-card" id="step-{{ s.step_name }}" data-status="{{ s.status }}">
+      <div>
+        <strong>{{ loop.index }}. {{ s.step_name | replace("_", " ") | title }}</strong>
+        <span class="badge badge-{{ s.status }}" data-step-badge>{{ s.status }}</span>
+        <div class="subtitle" data-step-msg>{{ s.message or "Pending" }}</div>
+      </div>
+      <div class="actions-row">
+        <div class="progress-track" aria-hidden="true">
+          <div class="progress-fill" style="width: {{ s.progress_pct }}%;"></div>
+        </div>
+        {% if s.status in ("failed", "stopped", "done", "waiting_input") %}
+        <form method="post" action="/migrations/{{ job.id }}/retry/{{ s.step_name }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit" class="btn btn-sm">Retry</button>
+        </form>
+        {% endif %}
+        {% if s.status in ("pending", "failed", "waiting_input") %}
+        <form method="post" action="/migrations/{{ job.id }}/skip/{{ s.step_name }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit" class="btn btn-sm">Skip</button>
+        </form>
+        {% endif %}
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+
+  {% if job.generated_credentials and (job.generated_credentials.get("account_password") or job.generated_credentials.get("db_passwords") or job.generated_credentials.get("mailboxes")) %}
+  <div class="card" style="margin-bottom:1.25rem;">
+    <h2>Generated Passwords (Save Safely)</h2>
+    <ul class="mono">
+      {% if job.generated_credentials.get("account_password") %}
+      <li>Account ({{ job.target_username }}): {{ job.generated_credentials["account_password"] }}</li>
+      {% endif %}
+      {% for u, pw in job.generated_credentials.get("db_passwords", {}).items() %}
+      <li>DB User {{ u }}: {{ pw }}</li>
+      {% endfor %}
+      {% for mb, pw in job.generated_credentials.get("mailboxes", {}).items() %}
+      <li>Mailbox {{ mb }}: {{ pw }}</li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+
+  {% if job.report %}
+  <div class="card" style="margin-bottom:1.25rem;">
+    <div style="display:flex; justify-content:space-between; align-items:center;">
+      <h2 style="margin:0;">Verification Report</h2>
+      <a href="/api/migrations/{{ job.id }}/report.json" class="btn btn-sm">Download JSON</a>
+    </div>
+    <p>{{ job.report.summary }}</p>
+    <div class="cap-list">
+      <div class="cap-item"><strong>Files:</strong> {{ "OK" if job.report.files_ok else "Issues" }} ({{ job.report.files_checked }} checked)</div>
+      <div class="cap-item"><strong>Databases:</strong> {{ "OK" if job.report.db_ok else "Issues" }} ({{ job.report.db_tables | length }} DBs)</div>
+      <div class="cap-item"><strong>Mail:</strong> {{ "OK" if job.report.mail_ok else "Issues" }} ({{ job.report.mail_folders | length }} mailboxes)</div>
+    </div>
+  </div>
+  {% endif %}
+
+  {% if job.dns_cutover %}
+  <div class="card" style="margin-bottom:1.25rem;">
+    <h2>DNS Cutover Checklist ({{ job.dns_cutover.domain }})</h2>
+    <p class="subtitle">
+      Source IP: <span class="mono">{{ job.dns_cutover.source_ip or "—" }}</span> →
+      Target IP: <span class="mono">{{ job.dns_cutover.target_ip or "—" }}</span>
+    </p>
+
+    <div tabindex="0" role="region" aria-labelledby="cutover-cap" class="table-wrapper" style="margin-bottom:1rem;">
+      <table>
+        <caption id="cutover-cap">Recommended DNS Record Updates</caption>
+        <thead>
+          <tr><th scope="col">Name</th><th scope="col">Type</th><th scope="col">Current</th><th scope="col">New Value</th></tr>
+        </thead>
+        <tbody>
+          {% for r in job.dns_cutover.records_to_update %}
+          <tr>
+            <td class="mono">{{ r["name"] }}</td>
+            <td><span class="badge badge-neutral">{{ r["type"] }}</span></td>
+            <td class="mono">{{ r["old_value"] }}</td>
+            <td class="mono"><strong>{{ r["new_value"] }}</strong></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="actions-row">
+      <button type="button" id="check-dns-btn" class="btn btn-primary" data-job-id="{{ job.id }}" data-csrf="{{ csrf_token }}">Check Live DNS Propagation</button>
+      <form method="post" action="/migrations/{{ job.id }}/delta-sync">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn">Run Final Delta Sync</button>
+      </form>
+      <form method="post" action="/migrations/{{ job.id }}/complete">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn">Mark Cutover Complete</button>
+      </form>
+    </div>
+    <div id="dns-check-result" style="margin-top:0.85rem;"></div>
+  </div>
+  {% endif %}
+
+  <div class="card">
+    <h2>Live Execution Log</h2>
+    <pre id="migration-logs" class="log-box">{% for ln in logs %}[{{ ln.level }}] {{ ln.step_name ~ ": " if ln.step_name else "" }}{{ ln.message }}
+{% endfor %}</pre>
+  </div>
+</div>
+{% endblock %}

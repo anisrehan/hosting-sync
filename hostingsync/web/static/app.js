@@ -321,3 +321,170 @@
     }
   });
 })();
+
+// ------------------------------------------------------------------
+// New Migration Wizard dynamic loaders
+// ------------------------------------------------------------------
+(() => {
+  const srcServerSel = document.getElementById("mig-src-server");
+  const srcAccountSel = document.getElementById("mig-src-account");
+  const dstServerSel = document.getElementById("mig-dst-server");
+  const dstPlanSel = document.getElementById("mig-dst-plan");
+  const targetUserIn = document.getElementById("mig-target-user");
+  const targetDomainIn = document.getElementById("mig-target-domain");
+
+  async function loadSourceAccounts() {
+    if (!srcServerSel || !srcAccountSel || !srcServerSel.value) return;
+    srcAccountSel.innerHTML = '<option value="">Loading accounts...</option>';
+    try {
+      const resp = await fetch(`/api/servers/${srcServerSel.value}/accounts-json`);
+      const data = await resp.json();
+      if (!resp.ok || !Array.isArray(data) || !data.length) {
+        srcAccountSel.innerHTML = '<option value="">No accounts found</option>';
+        return;
+      }
+      srcAccountSel.innerHTML = "";
+      for (const a of data) {
+        const opt = document.createElement("option");
+        opt.value = a.identifier;
+        opt.textContent = `${a.domain} (${a.username})`;
+        opt.dataset.username = a.username;
+        opt.dataset.domain = a.domain;
+        srcAccountSel.appendChild(opt);
+      }
+      syncSelectedAccount();
+    } catch {
+      srcAccountSel.innerHTML = '<option value="">Error loading accounts</option>';
+    }
+  }
+
+  function syncSelectedAccount() {
+    const opt = srcAccountSel?.selectedOptions?.[0];
+    if (!opt || !opt.value) return;
+    if (targetUserIn && !targetUserIn.dataset.touched) {
+      targetUserIn.value = (opt.dataset.username || "").replace(/[^a-z0-9]/gi, "").toLowerCase().slice(0, 16) || "user1";
+    }
+    if (targetDomainIn && !targetDomainIn.dataset.touched) {
+      targetDomainIn.value = opt.dataset.domain || "";
+    }
+  }
+
+  async function loadTargetPlans() {
+    if (!dstServerSel || !dstPlanSel || !dstServerSel.value) return;
+    dstPlanSel.innerHTML = '<option value="">Loading plans...</option>';
+    try {
+      const resp = await fetch(`/api/servers/${dstServerSel.value}/plans-json`);
+      const plans = await resp.json();
+      dstPlanSel.innerHTML = '<option value="">(Default / Server default)</option>';
+      if (resp.ok && Array.isArray(plans)) {
+        for (const p of plans) {
+          const opt = document.createElement("option");
+          opt.value = p;
+          opt.textContent = p;
+          dstPlanSel.appendChild(opt);
+        }
+      }
+    } catch {
+      dstPlanSel.innerHTML = '<option value="">(Default)</option>';
+    }
+  }
+
+  targetUserIn?.addEventListener("input", () => { targetUserIn.dataset.touched = "true"; });
+  targetDomainIn?.addEventListener("input", () => { targetDomainIn.dataset.touched = "true"; });
+  srcServerSel?.addEventListener("change", loadSourceAccounts);
+  srcAccountSel?.addEventListener("change", syncSelectedAccount);
+  dstServerSel?.addEventListener("change", loadTargetPlans);
+  if (srcServerSel) loadSourceAccounts();
+  if (dstServerSel) loadTargetPlans();
+
+  // ------------------------------------------------------------------
+  // Live Migration Runner SSE + DNS Propagation Check
+  // ------------------------------------------------------------------
+  const runner = document.getElementById("migration-runner");
+  if (runner) {
+    const jobId = runner.dataset.jobId;
+    const statusBadge = document.getElementById("job-status-badge");
+    const logBox = document.getElementById("migration-logs");
+    const es = new EventSource(`/api/migrations/${jobId}/events`);
+
+    const applyStep = (s) => {
+      const card = document.getElementById(`step-${s.step || s.step_name}`);
+      if (!card) return;
+      if (s.status) {
+        card.dataset.status = s.status;
+        const b = card.querySelector("[data-step-badge]");
+        if (b) {
+          b.className = `badge badge-${s.status}`;
+          b.textContent = s.status;
+        }
+      }
+      if (typeof s.progress_pct === "number") {
+        const fill = card.querySelector(".progress-fill");
+        if (fill) fill.style.width = `${s.progress_pct}%`;
+      }
+      const msgEl = card.querySelector("[data-step-msg]");
+      if (msgEl && s.message !== undefined) msgEl.textContent = s.message;
+    };
+
+    es.addEventListener("snapshot", (e) => {
+      const data = JSON.parse(e.data);
+      if (statusBadge && data.status) {
+        statusBadge.className = `badge badge-${data.status}`;
+        statusBadge.textContent = data.status;
+      }
+      for (const s of data.steps || []) applyStep(s);
+    });
+
+    es.addEventListener("step", (e) => applyStep(JSON.parse(e.data)));
+
+    es.addEventListener("log", (e) => {
+      const data = JSON.parse(e.data);
+      if (logBox) {
+        logBox.textContent += `\n[${data.level || "info"}] ${data.step ? data.step + ": " : ""}${data.message}`;
+        logBox.scrollTop = logBox.scrollHeight;
+      }
+    });
+
+    es.addEventListener("job", (e) => {
+      const data = JSON.parse(e.data);
+      if (statusBadge && data.status) {
+        statusBadge.className = `badge badge-${data.status}`;
+        statusBadge.textContent = data.status;
+      }
+      if (["waiting_input", "ready_for_cutover", "completed", "failed", "stopped"].includes(data.status)) {
+        es.close();
+        window.location.reload();
+      }
+    });
+  }
+
+  const dnsBtn = document.getElementById("check-dns-btn");
+  if (dnsBtn) {
+    dnsBtn.addEventListener("click", async () => {
+      const jobId = dnsBtn.dataset.jobId;
+      const csrf = dnsBtn.dataset.csrf;
+      const out = document.getElementById("dns-check-result");
+      dnsBtn.disabled = true;
+      const orig = dnsBtn.textContent;
+      dnsBtn.textContent = "Checking resolvers…";
+      try {
+        const resp = await fetch(`/api/migrations/${jobId}/dns-check`, {
+          method: "POST",
+          headers: { "X-CSRF-Token": csrf },
+        });
+        const data = await resp.json();
+        if (out) {
+          const rows = (data.resolvers || []).map(
+            (r) => `<li><strong>${r.resolver}</strong>: A=[${(r.a || []).join(", ")}] ${r.matches_target ? "✓ Matches target" : "… Not yet"}</li>`
+          ).join("");
+          out.innerHTML = `<div class="alert ${data.propagated ? "alert-success" : "alert-info"}">Propagated on ${data.propagated_count}/${data.total_resolvers} resolvers<ul>${rows}</ul></div>`;
+        }
+      } catch (err) {
+        if (out) out.innerHTML = `<div class="alert alert-error">DNS check error: ${err}</div>`;
+      } finally {
+        dnsBtn.disabled = false;
+        dnsBtn.textContent = orig;
+      }
+    });
+  }
+})();

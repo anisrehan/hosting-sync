@@ -17,6 +17,10 @@ def _make_plesk_transport(role: str = "admin", with_xml: bool = False):
             if not with_xml:
                 return httpx.Response(404, text="Not enabled in mock")
             body = request.content.decode("utf-8", errors="replace")
+            if "<webspace><add>" in body or "<customer><add>" in body:
+                return httpx.Response(200, text='<packet><webspace><add><result><status>ok</status><id>999</id></result></add></webspace></packet>')
+            if "<webspace><get><filter><name>newsite.pk</name>" in body:
+                return httpx.Response(200, text='<packet><webspace><get><result><status>error</status><errcode>1013</errcode></result></get></webspace></packet>')
             if "<webspace>" in body:
                 return httpx.Response(
                     200,
@@ -96,6 +100,24 @@ def _make_plesk_transport(role: str = "admin", with_xml: bool = False):
                         '</get_info></mail></packet>'
                     ),
                 )
+            if "<service-plan>" in body:
+                return httpx.Response(
+                    200,
+                    text='<packet><service-plan><get><result><status>ok</status><name>Default Domain</name></result></get></service-plan></packet>',
+                )
+            if "<ip>" in body:
+                return httpx.Response(
+                    200,
+                    text='<packet><ip><get><result><status>ok</status><addresses><ip_info><ip_address>116.202.213.58</ip_address></ip_info></addresses></result></get></ip></packet>',
+                )
+            if "<add-db>" in body:
+                return httpx.Response(200, text='<packet><database><add-db><result><status>ok</status><id>109</id></result></add-db></database></packet>')
+            if "<add-db-user>" in body:
+                return httpx.Response(200, text='<packet><database><add-db-user><result><status>ok</status><id>202</id></result></add-db-user></database></packet>')
+            if "<mail><create>" in body or "<mail><update>" in body:
+                return httpx.Response(200, text='<packet><mail><create><result><status>ok</status></result></mail></packet>')
+            if "<ftp-user><add>" in body or "<ftp-user><del>" in body:
+                return httpx.Response(200, text='<packet><ftp-user><add><result><status>ok</status></result></add></ftp-user></packet>')
             if "<dns>" in body:
                 return httpx.Response(
                     200,
@@ -306,3 +328,28 @@ async def test_plesk_fully_forbidden_surfaces_json_error():
     assert caps.tier == "unavailable"
     assert caps.error is not None
     assert "Remote API is disabled" in caps.error
+
+
+@pytest.mark.asyncio
+async def test_plesk_write_methods():
+    auth = ServerAuth(
+        panel_type="plesk",
+        host="s7.example.com",
+        port=8443,
+        auth_method="login",
+        username="webcare",
+        password="pw",
+    )
+    adapter = PleskAdapter(auth, transport=_make_plesk_transport("reseller", with_xml=True))
+    assert await adapter.list_plans() == ["Default Domain"]
+    assert await adapter.get_server_ip() == "116.202.213.58"
+    res = await adapter.create_account("newuser", "newsite.pk", "SecretPw1!", "Default Domain")
+    assert res["created"] is True
+    assert await adapter.create_database("arpackages.com.pk", "new_db") == "new_db"
+    assert await adapter.create_db_user("arpackages.com.pk", "new_u", "DbPw!") == "new_u"
+    await adapter.grant_db_user("arpackages.com.pk", "wp_vttod", "new_u", ["ALL"])
+    await adapter.create_mailbox("arpackages.com.pk", "sales@arpackages.com.pk", password="MailPw!", quota_mb=100)
+    await adapter.create_forwarder("arpackages.com.pk", "alias@arpackages.com.pk", "sales@arpackages.com.pk")
+    ftp = await adapter.create_temp_ftp("arpackages.com.pk")
+    assert ftp.temporary is True
+    await adapter.delete_temp_ftp("arpackages.com.pk", ftp.username)

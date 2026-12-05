@@ -5,7 +5,9 @@ from hostingsync.core.models import ServerAuth
 from hostingsync.panels.cpanel import CPanelAdapter
 
 
-def _make_cpanel_transport(*, fail_uapi_mail: bool = False):
+def _make_cpanel_transport(*, fail_uapi_mail: bool = False, reseller_privileges: bool = False):
+    calls: list[tuple] = []
+
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path == "/login/":
@@ -15,7 +17,22 @@ def _make_cpanel_transport(*, fail_uapi_mail: bool = False):
             return httpx.Response(200, json={"metadata": {"result": 1}, "data": {"version": "11.120.0.12"}})
 
         if path.endswith("/json-api/myprivs"):
+            if reseller_privileges:
+                return httpx.Response(
+                    200,
+                    json={"metadata": {"result": 1}, "data": {"privileges": [{"all": 0, "create-acct": 1, "edit-dns": 1}]}},
+                )
             return httpx.Response(200, json={"metadata": {"result": 1}, "data": {"privs": [{"all": 1}]}})
+
+        if path.endswith("/json-api/listpkgs"):
+            return httpx.Response(200, json={"metadata": {"result": 1}, "data": {"pkg": [{"name": "Basic_500MB"}]}})
+
+        if path.endswith("/json-api/get_shared_ip"):
+            return httpx.Response(200, json={"metadata": {"result": 1}, "data": {"ip": "192.0.2.10"}})
+
+        if path.endswith("/json-api/createacct"):
+            calls.append(("createacct", request.url.params.get("username"), request.url.params.get("domain")))
+            return httpx.Response(200, json={"metadata": {"result": 1}, "data": {}})
 
         if path.endswith("/json-api/listaccts"):
             return httpx.Response(
@@ -39,6 +56,8 @@ def _make_cpanel_transport(*, fail_uapi_mail: bool = False):
             )
 
         if path.endswith("/json-api/accountsummary"):
+            if request.url.params.get("user") == "newacct":
+                return httpx.Response(200, json={"metadata": {"result": 1}, "data": {"acct": []}})
             return httpx.Response(
                 200,
                 json={
@@ -119,10 +138,21 @@ def _make_cpanel_transport(*, fail_uapi_mail: bool = False):
                     200,
                     json={"result": {"status": 1, "data": [{"dest": "info@webcare.pk", "forward": "rehan@webcare.pk"}]}},
                 )
+            if mod == "Mysql" and func in ("create_database", "create_user", "set_privileges_on_database"):
+                calls.append((mod, func, dict(request.url.params)))
+                return httpx.Response(200, json={"result": {"status": 1, "data": None}})
+            if mod == "Email" and func in ("add_pop", "add_forwarder"):
+                calls.append((mod, func, dict(request.url.params)))
+                return httpx.Response(200, json={"result": {"status": 1, "data": None}})
+            if mod == "Ftp" and func in ("add_ftp", "delete_ftp"):
+                calls.append((mod, func, dict(request.url.params)))
+                return httpx.Response(200, json={"result": {"status": 1, "data": None}})
 
         return httpx.Response(404, json={"error": f"Unhandled {path}"})
 
-    return httpx.MockTransport(handler)
+    transport = httpx.MockTransport(handler)
+    transport.calls = calls  # type: ignore[attr-defined]
+    return transport
 
 
 @pytest.mark.asyncio
@@ -177,3 +207,39 @@ async def test_cpanel_token_and_partial_uapi_resilience():
     detail = await adapter.describe_account("webcare")
     assert detail.summary.username == "webcare"
     assert any("Mailbox listing unavailable" in n for n in detail.notes)
+
+
+@pytest.mark.asyncio
+async def test_cpanel_reseller_privileges_and_write_methods():
+    transport = _make_cpanel_transport(reseller_privileges=True)
+    auth = ServerAuth(
+        panel_type="cpanel",
+        host="s75b.example.com",
+        port=2087,
+        auth_method="login",
+        username="webcare",
+        password="secret",
+    )
+    adapter = CPanelAdapter(auth, transport=transport)
+    caps = await adapter.probe()
+    assert caps.privilege_level == "reseller"
+    assert caps.can_create_accounts is True
+    assert caps.can_read_dns is True
+
+    assert await adapter.list_plans() == ["Basic_500MB"]
+    assert await adapter.get_server_ip() == "192.0.2.10"
+
+    res = await adapter.create_account("newacct", "newacct.pk", "Pw123!", "Basic_500MB")
+    assert res["created"] is True
+
+    db = await adapter.create_database("newacct", "wp_db")
+    assert db == "newacct_wp_db"
+    u = await adapter.create_db_user("newacct", "wp_u", "DbPw123!")
+    assert u == "newacct_wp_u"
+    await adapter.grant_db_user("newacct", db, u, ["ALL"])
+    await adapter.create_mailbox("newacct", "info@newacct.pk", password="MailPw!", quota_mb=500)
+    await adapter.create_forwarder("newacct", "sales@newacct.pk", "info@newacct.pk")
+    ftp = await adapter.create_temp_ftp("newacct", domain="newacct.pk")
+    assert ftp.temporary is True
+    assert ftp.username.endswith("@newacct.pk")
+    await adapter.delete_temp_ftp("newacct", ftp.username)
