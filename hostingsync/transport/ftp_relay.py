@@ -22,6 +22,17 @@ class FtpClient:
         self.timeout = timeout
         self._ftp: Optional[ftplib.FTP] = None
 
+    def _chdir_root(self, ftp: ftplib.FTP) -> None:
+        target = (self.creds.root_path or "").strip()
+        if target and target not in (".", "/"):
+            try:
+                ftp.cwd(target)
+            except Exception:
+                if target.startswith("/"):
+                    ftp.cwd(target.lstrip("/"))
+                else:
+                    raise
+
     def connect(self) -> None:
         if self.creds.use_tls:
             try:
@@ -33,13 +44,16 @@ class FtpClient:
                 ftp.login(self.creds.username, self.creds.password)
                 ftp.prot_p()
                 self._ftp = ftp
+                self._chdir_root(self._ftp)
                 return
             except Exception:
-                pass
+                if self._ftp is not None:
+                    raise
         ftp_plain = ftplib.FTP(timeout=self.timeout)
         ftp_plain.connect(self.creds.host, int(self.creds.port or 21))
         ftp_plain.login(self.creds.username, self.creds.password)
         self._ftp = ftp_plain
+        self._chdir_root(self._ftp)
 
     def close(self) -> None:
         if self._ftp is not None:

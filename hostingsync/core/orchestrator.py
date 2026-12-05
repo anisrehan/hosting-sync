@@ -27,6 +27,17 @@ from hostingsync.verify.checker import (
 )
 
 
+def _format_exc(exc: Exception, secrets_list: list[Optional[str]]) -> str:
+    raw = str(exc).strip()
+    if raw and isinstance(exc, RuntimeError):
+        msg = raw
+    elif raw:
+        msg = f"{type(exc).__name__}: {raw}"
+    else:
+        msg = type(exc).__name__
+    return redact_secrets(msg, secrets_list)
+
+
 def _map_cpanel_db_name(username: str, raw: str, max_len: int) -> str:
     prefix = f"{username}_"
     clean = "".join(c if (c.isalnum() or c == "_") else "_" for c in raw)
@@ -639,7 +650,7 @@ class MigrationOrchestrator:
             self.store.update_migration_job_status(job_id, "stopped")
             self._emit(job_id, "job", {"status": "stopped"})
         except Exception as exc:
-            err_msg = redact_secrets(str(exc), all_secrets)
+            err_msg = _format_exc(exc, all_secrets)
             self._log(job_id, f"Migration failed: {err_msg}", level="error", secrets_list=all_secrets)
             for s in self.store.get_steps(job_id):
                 if s.status == "running":

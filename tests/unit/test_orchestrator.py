@@ -234,3 +234,37 @@ async def test_orchestrator_pause_and_ask_then_resume(tmp_path):
     fin = store.get_migration_job(job_id)
     assert fin.status == "ready_for_cutover"
     assert ("imap_sync", "info@arp.pk") in MockMigrationAdapter.calls
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_logs_empty_exception_type(tmp_path):
+    import httpx
+
+    class TimeoutCreateAdapter(MockMigrationAdapter):
+        async def create_account(self, username, domain, password, plan, email=""):
+            raise httpx.ReadTimeout("")
+
+    store = StateStore(db_path=tmp_path / "orch_err.db")
+    src_id = store.create_server("Plesk", ServerAuth(panel_type="plesk", host="s7.example.com", port=8443, username="webcare", password="pw"))
+    dst_id = store.create_server("cPanel", ServerAuth(panel_type="cpanel", host="s75.example.com", port=2087, username="webcare", password="pw"))
+
+    orch = MigrationOrchestrator(
+        store=store,
+        adapter_factory=TimeoutCreateAdapter,
+        relay_fn=_fake_relay,
+        php_helper_factory=MockPhpHelper,
+        imap_sync_fn=_fake_imap_sync,
+        imap_verify_fn=_fake_imap_verify,
+    )
+
+    job_id = await orch.build_plan(src_id, dst_id, "arp.pk", "arp", "arp.pk", "Basic", "auto_generate")
+    orch.start_job(job_id)
+    await orch._tasks[job_id]
+
+    failed_job = store.get_migration_job(job_id)
+    assert failed_job.status == "failed"
+    steps = store.get_steps(job_id)
+    assert steps[0].status == "failed"
+    assert "ReadTimeout" in steps[0].message
+    logs = store.get_logs(job_id)
+    assert any("ReadTimeout" in ln["message"] for ln in logs)

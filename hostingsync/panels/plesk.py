@@ -1,4 +1,5 @@
 """Plesk REST API v2 + XML API panel adapter (Basic Auth / API key + CLI wrapper + optional SSH)."""
+import asyncio
 import re
 import secrets
 from typing import Any, Optional
@@ -102,7 +103,7 @@ class PleskAdapter:
     def _xml_url(self) -> str:
         return f"https://{self.auth.host}:{self.auth.port}/enterprise/control/agent.php"
 
-    def _client(self) -> httpx.AsyncClient:
+    def _client(self, timeout: float = 30.0) -> httpx.AsyncClient:
         headers = {"Accept": "application/json"}
         auth_obj = None
         if self.auth.auth_method == "token":
@@ -119,7 +120,7 @@ class PleskAdapter:
             headers=headers,
             auth=auth_obj,
             verify=self.auth.verify_ssl,
-            timeout=20.0,
+            timeout=httpx.Timeout(connect=20.0, read=timeout, write=30.0, pool=30.0),
             transport=self._transport,
         )
 
@@ -824,7 +825,7 @@ class PleskAdapter:
         plan: str,
         email: str = "",
     ) -> dict:
-        async with self._client() as client:
+        async with self._client(timeout=180.0) as client:
             existing = await self._xml_call(
                 client,
                 f"<webspace><get><filter><name>{xml_escape(domain)}</name></filter>"
@@ -861,23 +862,50 @@ class PleskAdapter:
             ip_xml = f"<ip_address>{xml_escape(ip_addr)}</ip_address>" if ip_addr else ""
             plan_xml = f"<plan-name>{xml_escape(plan)}</plan-name>" if plan else ""
             ftp_login = f"{re.sub(r'[^a-zA-Z0-9]', '', username)[:8]}_{secrets.token_hex(3)}"
-            await self._xml_call_checked(
-                client,
-                "<webspace><add><gen_info>"
-                f"<name>{xml_escape(domain)}</name>"
-                f"<owner-login>{xml_escape(username)}</owner-login>"
-                "<htype>vrt_hst</htype>"
-                f"{ip_xml}"
-                "<status>0</status>"
-                "</gen_info>"
-                "<hosting><vrt_hst>"
-                f"<property><name>ftp_login</name><value>{xml_escape(ftp_login)}</value></property>"
-                f"<property><name>ftp_password</name><value>{xml_escape(password)}</value></property>"
-                "</vrt_hst></hosting>"
-                f"{plan_xml}"
-                "</add></webspace>",
-            )
-            return {"created": True, "existing": False, "domain": domain}
+            try:
+                await self._xml_call_checked(
+                    client,
+                    "<webspace><add><gen_info>"
+                    f"<name>{xml_escape(domain)}</name>"
+                    f"<owner-login>{xml_escape(username)}</owner-login>"
+                    "<htype>vrt_hst</htype>"
+                    f"{ip_xml}"
+                    "<status>0</status>"
+                    "</gen_info>"
+                    "<hosting><vrt_hst>"
+                    f"<property><name>ftp_login</name><value>{xml_escape(ftp_login)}</value></property>"
+                    f"<property><name>ftp_password</name><value>{xml_escape(password)}</value></property>"
+                    "</vrt_hst></hosting>"
+                    f"{plan_xml}"
+                    "</add></webspace>",
+                )
+                return {"created": True, "existing": False, "domain": domain}
+            except httpx.ReadTimeout:
+                for attempt in range(3):
+                    if attempt > 0:
+                        await asyncio.sleep(3)
+                    try:
+                        async with self._client() as poll_client:
+                            ws_check = await self._xml_call(
+                                poll_client,
+                                f"<webspace><get><filter><name>{xml_escape(domain)}</name></filter>"
+                                "<dataset><gen_info/></dataset></get></webspace>",
+                            )
+                            if ws_check is not None and any(
+                                r.findtext("status") == "ok"
+                                for r in ws_check.findall("./webspace/get/result")
+                            ):
+                                return {
+                                    "created": True,
+                                    "existing": False,
+                                    "domain": domain,
+                                    "verified_after_timeout": True,
+                                }
+                    except Exception:
+                        pass
+                raise RuntimeError(
+                    f"Plesk webspace creation timed out and '{domain}' was not found on target."
+                )
 
     async def create_database(self, account_id: str, db_name: str) -> str:
         async with self._client() as client:
@@ -1038,6 +1066,15 @@ class PleskAdapter:
     ) -> FtpCredentials:
         async with self._client() as client:
             ws_id, dname, ws_res = await self._find_webspace(client, domain or account_id)
+            raw_doc = (docroot or "").strip()
+            marker = f"/{dname}/"
+            if marker in raw_doc:
+                rel_docroot = raw_doc.split(marker, 1)[1].strip("/") or "httpdocs"
+            elif raw_doc.startswith("/var/www/") or raw_doc.startswith("/srv/"):
+                rel_docroot = "httpdocs"
+            else:
+                rel_docroot = raw_doc.strip("/") or "httpdocs"
+
             ftp_user = f"hs_{secrets.token_hex(4)}"
             ftp_pwd = secrets.token_urlsafe(18)
             try:
@@ -1055,7 +1092,7 @@ class PleskAdapter:
                     port=21,
                     username=ftp_user,
                     password=ftp_pwd,
-                    root_path=docroot or "/httpdocs",
+                    root_path=rel_docroot,
                     use_tls=True,
                     temporary=True,
                 )
@@ -1076,7 +1113,7 @@ class PleskAdapter:
                     port=21,
                     username=existing_user,
                     password=existing_pwd,
-                    root_path=docroot or "/httpdocs",
+                    root_path=rel_docroot,
                     use_tls=True,
                     temporary=False,
                 )

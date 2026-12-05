@@ -254,16 +254,17 @@ class PhpHelperClient:
         async with httpx.AsyncClient(verify=False, timeout=180.0, transport=self._transport) as client:
             for url, extra_hdrs in candidates:
                 headers = {"X-HS-Token": self.token, **extra_hdrs}
+                req_kwargs: dict = {
+                    "params": {"action": action},
+                    "headers": headers,
+                    "data": data,
+                    "files": files,
+                    "json": json_body,
+                }
+                if url.startswith("https://") and "Host" in extra_hdrs:
+                    req_kwargs["extensions"] = {"sni_hostname": self.domain}
                 try:
-                    resp = await client.request(
-                        method,
-                        url,
-                        params={"action": action},
-                        headers=headers,
-                        data=data,
-                        files=files,
-                        json=json_body,
-                    )
+                    resp = await client.request(method, url, **req_kwargs)
                     if resp.status_code == 200:
                         self._base_url = url
                         self._base_headers = extra_hdrs
@@ -273,7 +274,12 @@ class PhpHelperClient:
                     )
                 except Exception as exc:
                     last_exc = exc
-        raise RuntimeError(f"Could not reach PHP helper on {self.domain}: {last_exc}")
+        err_detail = (
+            f"{type(last_exc).__name__}: {last_exc}"
+            if last_exc and str(last_exc)
+            else (type(last_exc).__name__ if last_exc else "Unknown error")
+        )
+        raise RuntimeError(f"Could not reach PHP helper on {self.domain}: {err_detail}")
 
     async def ping(self) -> dict:
         resp = await self._request("GET", "ping")

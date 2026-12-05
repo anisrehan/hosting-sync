@@ -350,6 +350,65 @@ async def test_plesk_write_methods():
     await adapter.grant_db_user("arpackages.com.pk", "wp_vttod", "new_u", ["ALL"])
     await adapter.create_mailbox("arpackages.com.pk", "sales@arpackages.com.pk", password="MailPw!", quota_mb=100)
     await adapter.create_forwarder("arpackages.com.pk", "alias@arpackages.com.pk", "sales@arpackages.com.pk")
-    ftp = await adapter.create_temp_ftp("arpackages.com.pk")
+    ftp = await adapter.create_temp_ftp(
+        "arpackages.com.pk",
+        domain="arpackages.com.pk",
+        docroot="/var/www/vhosts/arpackages.com.pk/httpdocs",
+    )
     assert ftp.temporary is True
+    assert ftp.root_path == "httpdocs"
     await adapter.delete_temp_ftp("arpackages.com.pk", ftp.username)
+
+
+@pytest.mark.asyncio
+async def test_plesk_create_account_recovers_after_read_timeout(monkeypatch):
+    async def _fast_sleep(_sec):
+        return None
+
+    monkeypatch.setattr("hostingsync.panels.plesk.asyncio.sleep", _fast_sleep)
+    created_flag = {"done": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/enterprise/control/agent.php":
+            body = request.content.decode("utf-8", errors="replace")
+            if "<webspace><get>" in body:
+                if created_flag["done"]:
+                    return httpx.Response(
+                        200,
+                        text="<packet><webspace><get><result><status>ok</status><id>55</id></result></get></webspace></packet>",
+                    )
+                return httpx.Response(
+                    200,
+                    text="<packet><webspace><get><result><status>error</status></result></get></webspace></packet>",
+                )
+            if "<customer><get>" in body:
+                return httpx.Response(
+                    200,
+                    text="<packet><customer><get><result><status>ok</status><id>9</id></result></get></customer></packet>",
+                )
+            if "<ip><get" in body:
+                return httpx.Response(
+                    200,
+                    text="<packet><ip><get><result><status>ok</status><addresses><ip_info><ip_address>116.202.213.58</ip_address></ip_info></addresses></result></get></ip></packet>",
+                )
+            if "<webspace><add>" in body:
+                created_flag["done"] = True
+                raise httpx.ReadTimeout("", request=request)
+        return httpx.Response(404)
+
+    auth = ServerAuth(
+        panel_type="plesk",
+        host="s7.example.com",
+        port=8443,
+        auth_method="login",
+        username="webcare",
+        password="pw",
+    )
+    adapter = PleskAdapter(auth, transport=httpx.MockTransport(handler))
+    res = await adapter.create_account("newuser", "newsite.pk", "SecretPw1!", "Default Domain")
+    assert res == {
+        "created": True,
+        "existing": False,
+        "domain": "newsite.pk",
+        "verified_after_timeout": True,
+    }

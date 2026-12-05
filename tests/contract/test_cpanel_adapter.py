@@ -239,7 +239,49 @@ async def test_cpanel_reseller_privileges_and_write_methods():
     await adapter.grant_db_user("newacct", db, u, ["ALL"])
     await adapter.create_mailbox("newacct", "info@newacct.pk", password="MailPw!", quota_mb=500)
     await adapter.create_forwarder("newacct", "sales@newacct.pk", "info@newacct.pk")
-    ftp = await adapter.create_temp_ftp("newacct", domain="newacct.pk")
+    ftp = await adapter.create_temp_ftp("newacct", domain="newacct.pk", docroot="/home/newacct/public_html")
     assert ftp.temporary is True
     assert ftp.username.endswith("@newacct.pk")
+    assert ftp.root_path == "."
+    ftp_calls = [c for c in transport.calls if c[:2] == ("Ftp", "add_ftp")]
+    assert ftp_calls[-1][2]["homedir"] == "public_html"
     await adapter.delete_temp_ftp("newacct", ftp.username)
+
+
+@pytest.mark.asyncio
+async def test_cpanel_create_account_recovers_after_read_timeout(monkeypatch):
+    async def _fast_sleep(_sec):
+        return None
+
+    monkeypatch.setattr("hostingsync.panels.cpanel.asyncio.sleep", _fast_sleep)
+    created_flag = {"done": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/login/":
+            return httpx.Response(200, json={"status": 1, "security_token": "/cpsess99887766"})
+        if path.endswith("/json-api/accountsummary"):
+            if created_flag["done"]:
+                return httpx.Response(200, json={"metadata": {"result": 1}, "data": {"acct": [{"user": "newacct"}]}})
+            return httpx.Response(200, json={"metadata": {"result": 1}, "data": {"acct": []}})
+        if path.endswith("/json-api/createacct"):
+            created_flag["done"] = True
+            raise httpx.ReadTimeout("", request=request)
+        return httpx.Response(404)
+
+    auth = ServerAuth(
+        panel_type="cpanel",
+        host="s75b.example.com",
+        port=2087,
+        auth_method="login",
+        username="webcare",
+        password="secret",
+    )
+    adapter = CPanelAdapter(auth, transport=httpx.MockTransport(handler))
+    res = await adapter.create_account("newacct", "newacct.pk", "Pw123!", "Basic_500MB")
+    assert res == {
+        "created": True,
+        "existing": False,
+        "username": "newacct",
+        "verified_after_timeout": True,
+    }

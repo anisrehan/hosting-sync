@@ -1,4 +1,5 @@
 """cPanel / WHM panel adapter (WHM API 1 + UAPI + optional SSH)."""
+import asyncio
 import re
 import secrets
 from typing import Any, Optional
@@ -68,10 +69,10 @@ class CPanelAdapter:
             self.auth.ssh.private_key,
         ]
 
-    def _client(self) -> httpx.AsyncClient:
+    def _client(self, timeout: float = 30.0) -> httpx.AsyncClient:
         return httpx.AsyncClient(
             verify=self.auth.verify_ssl,
-            timeout=30.0,
+            timeout=httpx.Timeout(connect=30.0, read=timeout, write=30.0, pool=30.0),
             transport=self._transport,
             follow_redirects=False,
         )
@@ -497,7 +498,7 @@ class CPanelAdapter:
         plan: str,
         email: str = "",
     ) -> dict:
-        async with self._client() as client:
+        async with self._client(timeout=180.0) as client:
             base_url, headers, _ = await self._authenticate(client)
             try:
                 existing = await self._whm_call(
@@ -518,8 +519,31 @@ class CPanelAdapter:
             if email:
                 params["contactemail"] = email
 
-            await self._whm_call(client, base_url, headers, "createacct", params)
-            return {"created": True, "existing": False, "username": username}
+            try:
+                await self._whm_call(client, base_url, headers, "createacct", params)
+                return {"created": True, "existing": False, "username": username}
+            except httpx.ReadTimeout:
+                for attempt in range(3):
+                    if attempt > 0:
+                        await asyncio.sleep(3)
+                    try:
+                        async with self._client() as poll_client:
+                            p_base, p_headers, _ = await self._authenticate(poll_client)
+                            existing = await self._whm_call(
+                                poll_client, p_base, p_headers, "accountsummary", {"user": username}
+                            )
+                            if existing.get("acct"):
+                                return {
+                                    "created": True,
+                                    "existing": False,
+                                    "username": username,
+                                    "verified_after_timeout": True,
+                                }
+                    except Exception:
+                        pass
+                raise RuntimeError(
+                    f"WHM createacct timed out waiting for response and account '{username}' was not found on target."
+                )
 
     async def create_database(self, account_id: str, db_name: str) -> str:
         target_db = _cpanel_prefixed(account_id, db_name, 63)
@@ -621,7 +645,8 @@ class CPanelAdapter:
     ) -> FtpCredentials:
         suffix = f"hs{secrets.token_hex(4)}"
         pwd = secrets.token_urlsafe(18)
-        homedir = docroot or "public_html"
+        raw_docroot = (docroot or "").strip()
+        homedir = re.sub(r"^/home[^/]*/[^/]+/?", "", raw_docroot).lstrip("/") or "public_html"
         async with self._client() as client:
             base_url, headers, _ = await self._authenticate(client)
             target_domain = domain
@@ -649,7 +674,7 @@ class CPanelAdapter:
                 port=21,
                 username=full_user,
                 password=pwd,
-                root_path=homedir,
+                root_path=".",
                 use_tls=True,
                 temporary=True,
             )
