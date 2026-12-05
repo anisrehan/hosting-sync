@@ -5,14 +5,28 @@ from hostingsync.core.models import ServerAuth
 from hostingsync.panels.plesk import PleskAdapter
 
 
-def _make_plesk_transport():
+def _make_plesk_transport(role: str = "admin"):
+    """Simulate Plesk REST API v2 responses for admin, reseller, user, or blocked."""
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
+
+        if role == "blocked":
+            return httpx.Response(403, json={"code": 0, "message": "Remote API is disabled"})
+
         if path == "/api/v2/server":
-            return httpx.Response(200, json={"panel_version": "18.0.61", "platform": "Unix"})
+            if role == "admin":
+                return httpx.Response(200, json={"panel_version": "18.0.61", "platform": "Unix"})
+            return httpx.Response(403, json={"code": 0, "message": "Access denied for non-admin"})
+
+        if path == "/api/v2/clients":
+            if role in ("admin", "reseller"):
+                return httpx.Response(200, json=[{"id": 1, "login": "cust1"}])
+            return httpx.Response(403, json={"code": 0, "message": "Access denied"})
 
         if path == "/api/v2/cli/commands":
-            return httpx.Response(200, json=["subscription", "mail", "dns", "ftpsubaccount"])
+            if role == "admin":
+                return httpx.Response(200, json=["subscription", "mail", "dns", "ftpsubaccount"])
+            return httpx.Response(403, json={"code": 0, "message": "CLI requires admin"})
 
         if path == "/api/v2/domains":
             if request.url.params.get("name") == "webcare.pk":
@@ -58,7 +72,7 @@ def _make_plesk_transport():
 
 
 @pytest.mark.asyncio
-async def test_plesk_basic_and_token_probe_and_inspect():
+async def test_plesk_admin_probe_and_inspect():
     auth_login = ServerAuth(
         panel_type="plesk",
         host="s7.example.com",
@@ -67,9 +81,10 @@ async def test_plesk_basic_and_token_probe_and_inspect():
         username="admin",
         password="plesk-password",
     )
-    adapter = PleskAdapter(auth_login, transport=_make_plesk_transport())
+    adapter = PleskAdapter(auth_login, transport=_make_plesk_transport("admin"))
     caps = await adapter.probe()
     assert caps.panel_reachable is True
+    assert caps.privilege_level == "admin"
     assert caps.panel_version == "18.0.61"
     assert caps.can_create_accounts is True
     assert caps.can_manage_mailboxes is True
@@ -97,5 +112,62 @@ async def test_plesk_basic_and_token_probe_and_inspect():
         auth_method="token",
         api_token="plesk-key-xyz",
     )
-    caps_tok = await PleskAdapter(auth_token, transport=_make_plesk_transport()).probe()
+    caps_tok = await PleskAdapter(auth_token, transport=_make_plesk_transport("admin")).probe()
     assert caps_tok.auth_resolved_as == "plesk_api_key"
+
+
+@pytest.mark.asyncio
+async def test_plesk_reseller_and_customer_levels():
+    reseller_auth = ServerAuth(
+        panel_type="plesk",
+        host="s7.example.com",
+        port=8443,
+        auth_method="login",
+        username="reseller1",
+        password="pw",
+    )
+    res_adapter = PleskAdapter(reseller_auth, transport=_make_plesk_transport("reseller"))
+    res_caps = await res_adapter.probe()
+    assert res_caps.panel_reachable is True
+    assert res_caps.privilege_level == "reseller"
+    assert res_caps.tier == "api_only"
+    assert res_caps.can_list_accounts is True
+    assert res_caps.can_create_accounts is True
+    assert res_caps.can_manage_databases is True
+    assert res_caps.can_manage_mailboxes is False
+
+    res_detail = await res_adapter.describe_account("webcare.pk")
+    assert res_detail.databases[0].name == "webcare_db"
+    assert any("CLI endpoints unavailable" in n for n in res_detail.notes)
+
+    user_auth = ServerAuth(
+        panel_type="plesk",
+        host="s7.example.com",
+        port=8443,
+        auth_method="login",
+        username="customer1",
+        password="pw",
+    )
+    user_caps = await PleskAdapter(user_auth, transport=_make_plesk_transport("user")).probe()
+    assert user_caps.panel_reachable is True
+    assert user_caps.privilege_level == "user"
+    assert user_caps.tier == "api_only"
+    assert user_caps.can_list_accounts is True
+    assert user_caps.can_create_accounts is False
+
+
+@pytest.mark.asyncio
+async def test_plesk_fully_forbidden_surfaces_json_error():
+    auth = ServerAuth(
+        panel_type="plesk",
+        host="s7.example.com",
+        port=8443,
+        auth_method="login",
+        username="user1",
+        password="pw",
+    )
+    caps = await PleskAdapter(auth, transport=_make_plesk_transport("blocked")).probe()
+    assert caps.panel_reachable is False
+    assert caps.tier == "unavailable"
+    assert caps.error is not None
+    assert "Remote API is disabled" in caps.error

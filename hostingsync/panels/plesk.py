@@ -28,6 +28,28 @@ def _parse_kv_lines(stdout: str) -> dict[str, str]:
     return result
 
 
+def _extract_error(resp: httpx.Response) -> str:
+    """Extract a readable error message from a Plesk REST API error response."""
+    detail = ""
+    try:
+        body = resp.json()
+        if isinstance(body, dict):
+            raw = body.get("message") or body.get("detail") or body.get("error") or body.get("errors")
+            if isinstance(raw, list):
+                detail = "; ".join(str(x) for x in raw if x)
+            elif raw:
+                detail = str(raw)
+    except Exception:
+        pass
+
+    if not detail:
+        text = (resp.text or "").strip()
+        if text:
+            detail = " ".join(text.split())[:300]
+
+    return f"HTTP {resp.status_code}: {detail}" if detail else f"HTTP {resp.status_code}"
+
+
 class PleskAdapter:
     """Adapter for Plesk servers using REST API v2 and optional SSH."""
 
@@ -67,24 +89,28 @@ class PleskAdapter:
             transport=self._transport,
         )
 
+    def _raise_for_api_error(self, resp: httpx.Response) -> None:
+        if resp.status_code >= 400:
+            raise RuntimeError(redact_secrets(_extract_error(resp), self._secrets()))
+
     async def _cli_call(self, client: httpx.AsyncClient, command: str, params: list[str]) -> str:
         resp = await client.post(
             f"/cli/{command}/call",
             json={"params": params},
         )
-        resp.raise_for_status()
+        self._raise_for_api_error(resp)
         data = resp.json()
         if isinstance(data, dict) and data.get("code", 0) not in (0, None):
             raise RuntimeError(data.get("stderr") or f"CLI {command} failed with code {data.get('code')}")
         return str(data.get("stdout") or "") if isinstance(data, dict) else ""
 
-    async def _fetch_cli_commands(self, client: httpx.AsyncClient) -> list[str]:
+    async def _fetch_cli_commands(self, client: httpx.AsyncClient) -> tuple[list[str], Optional[int]]:
         resp = await client.get("/cli/commands")
         if resp.status_code >= 400:
-            return []
+            return [], resp.status_code
         raw = resp.json()
         if not isinstance(raw, list):
-            return []
+            return [], resp.status_code
         cmds: list[str] = []
         for item in raw:
             if isinstance(item, str):
@@ -93,40 +119,75 @@ class PleskAdapter:
                 name = item.get("name") or item.get("id")
                 if name:
                     cmds.append(str(name))
-        return cmds
+        return cmds, resp.status_code
 
     async def probe(self) -> Capabilities:
         caps = Capabilities()
+        server_403_detail = ""
         try:
             async with self._client() as client:
                 srv_resp = await client.get("/server")
                 if srv_resp.status_code == 401:
-                    raise RuntimeError("Plesk authentication failed (HTTP 401).")
-                srv_resp.raise_for_status()
-                srv_data = srv_resp.json()
+                    raise RuntimeError(f"Plesk authentication failed ({_extract_error(srv_resp)}).")
+                if srv_resp.status_code == 200:
+                    srv_data = srv_resp.json()
+                    caps.panel_reachable = True
+                    caps.privilege_level = "admin"
+                    caps.panel_version = str(
+                        srv_data.get("panel_version")
+                        or srv_data.get("version")
+                        or ""
+                    )
+                elif srv_resp.status_code == 403:
+                    server_403_detail = _extract_error(srv_resp)
+                elif srv_resp.status_code >= 400:
+                    raise RuntimeError(_extract_error(srv_resp))
 
-                caps.panel_reachable = True
-                caps.panel_version = str(
-                    srv_data.get("panel_version")
-                    or srv_data.get("version")
-                    or ""
-                )
+                dom_resp = await client.get("/domains")
+                if dom_resp.status_code == 401:
+                    raise RuntimeError(f"Plesk authentication failed ({_extract_error(dom_resp)}).")
+                if dom_resp.status_code == 200:
+                    caps.panel_reachable = True
+                    caps.can_list_accounts = True
+                elif not caps.panel_reachable:
+                    raise RuntimeError(
+                        f"Plesk API access denied ({_extract_error(dom_resp)}). "
+                        "Check that Remote API is enabled, reseller/customer API permissions "
+                        "are granted, and IP restrictions allow this host."
+                    )
+
                 caps.auth_resolved_as = (
                     "plesk_api_key"
                     if self.auth.auth_method == "token"
                     else f"plesk_basic ({self.auth.username})"
                 )
-                caps.privilege_level = "admin" if self.auth.username in ("admin", "") else "reseller"
 
-                cli_cmds = await self._fetch_cli_commands(client)
+                if caps.privilege_level != "admin":
+                    cli_resp = await client.get("/clients")
+                    caps.privilege_level = "reseller" if cli_resp.status_code == 200 else "user"
+                    if server_403_detail:
+                        caps.warnings.append(
+                            f"/api/v2/server restricted ({server_403_detail}); "
+                            f"detected '{caps.privilege_level}' access level."
+                        )
+
+                cli_cmds, cli_status = await self._fetch_cli_commands(client)
                 caps.can_plesk_cli = cli_cmds
+                if cli_status == 403:
+                    caps.warnings.append(
+                        "/api/v2/cli/* requires administrator access; mailbox/DNS CLI discovery "
+                        "is unavailable without Admin API or SSH."
+                    )
 
-                dom_resp = await client.get("/domains")
-                caps.can_list_accounts = dom_resp.status_code == 200
-                caps.can_create_accounts = "subscription" in cli_cmds or caps.can_list_accounts
-                caps.can_manage_databases = True
+                db_resp = await client.get("/databases")
+                caps.can_manage_databases = db_resp.status_code == 200
+
+                caps.can_create_accounts = (
+                    ("subscription" in cli_cmds)
+                    or (caps.privilege_level in ("admin", "reseller") and caps.can_list_accounts)
+                )
                 caps.can_manage_mailboxes = "mail" in cli_cmds
-                caps.can_manage_ftp = "ftpsubaccount" in cli_cmds or "subscription" in cli_cmds
+                caps.can_manage_ftp = ("ftpsubaccount" in cli_cmds) or ("subscription" in cli_cmds)
                 caps.can_read_dns = "dns" in cli_cmds
         except Exception as exc:
             caps.error = redact_secrets(str(exc), self._secrets())
@@ -145,6 +206,11 @@ class PleskAdapter:
             caps.tier = "hybrid_ssh"
         elif caps.panel_reachable:
             caps.tier = "api_only"
+            if caps.privilege_level == "user":
+                caps.warnings.append(
+                    "Customer/user-level API access: cannot provision new accounts or read admin CLI endpoints; "
+                    "suitable as a scoped source account."
+                )
             caps.warnings.append(
                 "API-only mode: Plesk REST API does not expose plaintext mailbox passwords "
                 "or raw file checksums; file transfer uses FTPS relay and mail sync uses IMAP credentials."
@@ -156,7 +222,7 @@ class PleskAdapter:
     async def list_accounts(self) -> list[AccountSummary]:
         async with self._client() as client:
             resp = await client.get("/domains")
-            resp.raise_for_status()
+            self._raise_for_api_error(resp)
             raw = resp.json()
             if not isinstance(raw, list):
                 return []
@@ -188,7 +254,7 @@ class PleskAdapter:
     async def describe_account(self, identifier: str) -> AccountDetail:
         async with self._client() as client:
             dom_resp = await client.get("/domains", params={"name": identifier})
-            dom_resp.raise_for_status()
+            self._raise_for_api_error(dom_resp)
             dom_list = dom_resp.json()
             if not isinstance(dom_list, list) or not dom_list:
                 raise RuntimeError(f"Plesk domain '{identifier}' not found.")
@@ -200,7 +266,9 @@ class PleskAdapter:
             ip_str = str(ips[0]) if isinstance(ips, list) and ips else ""
 
             notes: list[str] = []
-            cli_cmds = await self._fetch_cli_commands(client)
+            cli_cmds, cli_status = await self._fetch_cli_commands(client)
+            if cli_status == 403:
+                notes.append("CLI endpoints unavailable (403 Forbidden — requires admin access).")
 
             docroot = str(main_dom.get("www_root") or "")
             php_ver = ""
@@ -248,7 +316,7 @@ class PleskAdapter:
             databases: list[DatabaseInfo] = []
             try:
                 db_resp = await client.get("/databases", params={"domain": name})
-                db_resp.raise_for_status()
+                self._raise_for_api_error(db_resp)
                 db_raw = db_resp.json()
                 users_by_db: dict[Any, list[DatabaseUser]] = {}
                 try:
@@ -286,7 +354,7 @@ class PleskAdapter:
                             mailboxes.append(MailboxInfo(email=m.group(1), has_password_hash=False))
                 except Exception as exc:
                     notes.append(f"Mailboxes unavailable: {exc}")
-            else:
+            elif cli_status != 403:
                 notes.append("Plesk 'mail' CLI endpoint not exposed; mailbox list skipped.")
 
             dns_records: list[DnsRecord] = []
