@@ -36,6 +36,7 @@ def _make_plesk_transport(role: str = "admin", with_xml: bool = False):
                         '<hosting><vrt_hst>'
                         '<property><name>www_root</name><value>/var/www/vhosts/arpackages.com.pk/httpdocs</value></property>'
                         '<property><name>php_handler_id</name><value>plesk-php83-fpm</value></property>'
+                        '<property><name>ftp_quota</name><value>52428800</value></property>'
                         '<property><name>ftp_password</name><value>should_never_leak</value></property>'
                         '</vrt_hst></hosting></data>'
                         '</result></get></webspace></packet>'
@@ -298,6 +299,7 @@ async def test_plesk_reseller_xml_api_list_and_describe():
     assert accts[0].username == "arpackages4531"
     assert accts[0].email == "info@arpackages.com.pk"
     assert accts[0].disk_used_mb == 10.0
+    assert await adapter.get_account_free_bytes("arpackages.com.pk") == 40 * 1024 * 1024
 
     detail = await adapter.describe_account("arpackages.com.pk")
     assert detail.summary.username == "arpackages4531"

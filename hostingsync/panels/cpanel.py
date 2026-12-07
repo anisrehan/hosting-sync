@@ -294,6 +294,17 @@ class CPanelAdapter:
                 pass
             return shared_ip
 
+    async def get_account_free_bytes(self, account_id: str) -> Optional[int]:
+        async with self._client() as client:
+            base_url, headers, _ = await self._authenticate(client)
+            data = await self._whm_call(client, base_url, headers, "accountsummary", {"user": account_id})
+        account = next(iter(data.get("acct") or []), {})
+        used = _parse_disk_mb(account.get("diskused"))
+        limit = _parse_disk_mb(account.get("disklimit"))
+        if used is None or limit is None:
+            return None
+        return max(0, int((limit - used) * 1024 * 1024))
+
     async def describe_account(self, identifier: str) -> AccountDetail:
         async with self._client() as client:
             base_url, headers, _ = await self._authenticate(client)

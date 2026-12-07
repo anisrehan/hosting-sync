@@ -71,6 +71,7 @@ def _make_cpanel_transport(*, fail_uapi_mail: bool = False, reseller_privileges:
                                 "plan": "unlimited",
                                 "ip": "192.0.2.10",
                                 "diskused": "256M",
+                                "disklimit": "512M",
                                 "suspended": 0,
                             }
                         ]
@@ -178,6 +179,7 @@ async def test_cpanel_login_probe_and_inspect():
     assert len(accts) == 1
     assert accts[0].username == "webcare"
     assert accts[0].disk_used_mb == 256.0
+    assert await adapter.get_account_free_bytes("webcare") == 256 * 1024 * 1024
 
     detail = await adapter.describe_account("webcare")
     assert [d.name for d in detail.domains] == ["webcare.pk", "app.webcare.pk"]

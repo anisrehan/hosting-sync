@@ -189,7 +189,7 @@ def test_web_app_full_phase1_flow(tmp_path):
     assert "Plesk Source Updated" not in r.text
 
 
-def test_web_app_migration_plan_and_runner(tmp_path):
+def test_web_app_migration_plan_and_runner(tmp_path, monkeypatch):
     from hostingsync.core.state import StateStore
 
     db_path = tmp_path / "mig_web.db"
@@ -269,3 +269,50 @@ def test_web_app_migration_plan_and_runner(tmp_path):
     rep = client.get("/api/migrations/1/report.json")
     assert rep.status_code == 200
     assert rep.json()["job_id"] == 1
+
+    store.update_step(1, "transfer_files", status="failed")
+    store.update_migration_job_status(1, "failed")
+    run_html = client.get("/migrations/1").text
+    assert "Retry via FTPS" in run_html
+    started = []
+    monkeypatch.setattr(orch, "start_job", started.append)
+    retry = client.post(
+        "/migrations/1/retry/transfer_files",
+        data={"csrf_token": _extract_csrf(run_html), "use_ftps": "true"},
+        follow_redirects=False,
+    )
+    assert retry.status_code == 303
+    step = next(step for step in store.get_steps(1) if step.step_name == "transfer_files")
+    assert step.status == "pending"
+    assert step.details["use_ftps"] is True
+    assert started == [1]
+
+    skipped_run = client.post(
+        "/migrations/1/skip/transfer_files",
+        data={"csrf_token": _extract_csrf(run_html)},
+        follow_redirects=True,
+    )
+    assert skipped_run.status_code == 200
+    skipped_card = skipped_run.text.split('id="step-transfer_files"', 1)[1].split('class="step-card"', 1)[0]
+    assert 'data-status="skipped"' in skipped_card
+    assert 'action="/migrations/1/retry/transfer_files"' in skipped_card
+    assert "Retry via FTPS" not in skipped_card
+    assert started == [1]
+
+    retry = client.post(
+        "/migrations/1/retry/transfer_files",
+        data={"csrf_token": _extract_csrf(skipped_run.text)},
+        follow_redirects=False,
+    )
+    assert retry.status_code == 303
+    step = next(step for step in store.get_steps(1) if step.step_name == "transfer_files")
+    assert step.status == "pending"
+    assert step.details["use_ftps"] is False
+    assert started == [1, 1]
+
+    store.update_step(1, "transfer_files", status="failed")
+    store.get_file_checkpoint(1, create=True)
+    store.save_file_batch(1, 0, {"sha256": "test-receipt"})
+    run_html = client.get("/migrations/1").text
+    assert "Retry will resume from the verified ZIP batches." in run_html
+    assert "Retry via FTPS" not in run_html

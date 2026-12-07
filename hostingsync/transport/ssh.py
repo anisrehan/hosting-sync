@@ -1,5 +1,4 @@
 """Optional SSH probe helper using asyncssh."""
-import asyncssh
 from hostingsync.core.crypto import redact_secrets
 from hostingsync.core.models import SshConfig
 
@@ -23,9 +22,14 @@ async def probe_ssh(ssh: SshConfig, fallback_host: str, timeout: float = 10.0) -
         "username": username,
         "known_hosts": None,
         "connect_timeout": timeout,
+        # Use AsyncSSH defaults even if local SSH config enables legacy DSA.
+        "server_host_key_algs": "default",
+        "signature_algs": "default",
     }
 
     try:
+        import asyncssh
+
         if ssh.auth_type == "key":
             if not ssh.private_key.strip():
                 return {
@@ -35,6 +39,13 @@ async def probe_ssh(ssh: SshConfig, fallback_host: str, timeout: float = 10.0) -
                     "error": "SSH private key is empty.",
                 }
             key = asyncssh.import_private_key(ssh.private_key.strip())
+            if key.get_algorithm() == "ssh-dss":
+                return {
+                    "reachable": False,
+                    "is_root": False,
+                    "tools": [],
+                    "error": "DSA SSH keys are unsupported. Use an Ed25519 key.",
+                }
             connect_kwargs["client_keys"] = [key]
         else:
             connect_kwargs["password"] = ssh.password

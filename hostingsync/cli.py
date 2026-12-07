@@ -130,6 +130,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             host=args.host,
             port=args.port,
             reload=args.reload,
+            # Open migration event streams should not hold a shutdown open indefinitely.
+            timeout_graceful_shutdown=5,
         )
         return 0
     return 1

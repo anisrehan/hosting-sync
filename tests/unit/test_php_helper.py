@@ -5,12 +5,17 @@ import re
 import shutil
 import socket
 import subprocess
+import threading
 import time
 import httpx
 import pytest
 
-from hostingsync.core.models import FtpCredentials
-from hostingsync.transport.php_helper import PhpHelperClient, render_php_helper
+from hostingsync.core.models import AccountDetail, AccountSummary, FtpCredentials, MigrationPlan, ServerAuth
+from hostingsync.core.orchestrator import MigrationOrchestrator
+from hostingsync.core.state import StateStore
+from hostingsync.transport.php_helper import (
+    PhpHelperClient, PhpHelperRetryableError, SourceZipWriteError, TargetZipWriteError, render_php_helper,
+)
 
 
 def test_render_php_helper_embeds_token_and_expiry():
@@ -119,6 +124,8 @@ async def test_php_helper_pull_zip_and_chunked_upload(tmp_path):
             assert request.headers.get("content-type") == "application/octet-stream"
             offset = int(request.url.params["offset"])
             chunks.append((offset, request.content, sni))
+            if offset == 4 and len(chunks) == 2:
+                return httpx.Response(200, json={"ok": True, "written": 2, "size": 6})
             return httpx.Response(200, json={"ok": True, "written": len(request.content), "size": offset + len(request.content)})
         return httpx.Response(404)
 
@@ -136,18 +143,23 @@ async def test_php_helper_pull_zip_and_chunked_upload(tmp_path):
     assert chunks == [
         (0, b"0123", "example.com"),
         (4, b"4567", "example.com"),
+        (4, b"4567", "example.com"),
         (8, b"89", "example.com"),
     ]
 
 
 @pytest.mark.asyncio
-async def test_php_helper_http500_after_ping_reports_helper_failure():
+@pytest.mark.parametrize("write_failed", [False, True])
+async def test_php_helper_http500_after_ping_reports_helper_failure(write_failed):
     def handler(request: httpx.Request) -> httpx.Response:
         action = request.url.params.get("action")
         if action == "ping":
             return httpx.Response(200, json={"ok": True, "has_zip": True})
         if action == "zip_extract":
-            return httpx.Response(500, json={"ok": False, "error": "Disk full"})
+            payload = {"ok": False, "error": "Disk full"}
+            if write_failed:
+                payload["code"] = "target_zip_write_failed"
+            return httpx.Response(500, json=payload)
         return httpx.Response(404)
 
     client = PhpHelperClient(
@@ -156,9 +168,43 @@ async def test_php_helper_http500_after_ping_reports_helper_failure():
     await client.ping()
     with pytest.raises(RuntimeError) as exc_info:
         await client.extract_zip("_hs_x.zip")
+    assert isinstance(exc_info.value, TargetZipWriteError) is write_failed
     msg = str(exc_info.value)
     assert "PHP helper zip_extract failed on example.com (HTTP 500): Disk full" in msg
     assert "Could not reach PHP helper" not in msg
+
+
+@pytest.mark.asyncio
+async def test_php_helper_stops_upload_after_target_write_failure(tmp_path):
+    source_zip = tmp_path / "source.zip"
+    source_zip.write_bytes(b"0123456789")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.params["offset"])
+        return httpx.Response(500, json={
+            "ok": False,
+            "error": "Incomplete zip chunk write",
+            "code": "target_zip_write_failed",
+        })
+
+    calls = []
+    client = PhpHelperClient(None, domain="example.com", transport=httpx.MockTransport(handler))
+
+    with pytest.raises(TargetZipWriteError, match="Incomplete zip chunk write"):
+        await client.upload_zip_chunked(client.target_zip_name, source_zip, chunk_size=4)
+    assert calls == ["0"]
+
+
+@pytest.mark.asyncio
+async def test_zip_extract_timeout_identifies_the_failed_action():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.extensions["timeout"]["read"] == 60.0
+        raise httpx.ReadTimeout("")
+
+    client = PhpHelperClient(None, domain="example.com", transport=httpx.MockTransport(handler))
+    client.use_zip_checkpoint("0" * 32)
+    with pytest.raises(PhpHelperRetryableError, match="for zip_extract: ReadTimeout"):
+        await client.extract_zip(client.target_zip_name, batch=0)
 
 
 def _free_port() -> int:
@@ -179,7 +225,7 @@ def _wait_for_port(port: int, timeout: float = 3.0) -> None:
 
 
 @pytest.mark.asyncio
-async def test_real_php_zip_create_and_batched_stream_extract(tmp_path):
+async def test_real_php_zip_create_and_batched_stream_extract(tmp_path, monkeypatch):
     php_bin = shutil.which("php")
     if not php_bin:
         pytest.skip("php binary not installed")
@@ -236,6 +282,17 @@ async def test_real_php_zip_create_and_batched_stream_extract(tmp_path):
         assert (await src_helper.ping())["has_zip"] is True
         assert (await dst_helper.ping())["has_zip"] is True
 
+        expired_zip = dst_dir / "_hs_0123456789abcdef.zip"
+        expired_zip.write_bytes(b"abandoned")
+        os.utime(expired_zip, (time.time() - 7300, time.time() - 7300))
+        fresh_zip = dst_dir / "_hs_fedcba9876543210.zip"
+        fresh_zip.write_bytes(b"active")
+        capacity = await dst_helper.prepare_destination()
+        assert capacity["free_bytes"] > 0
+        assert capacity["removed_archives"] == 1
+        assert not expired_zip.exists()
+        assert fresh_zip.exists()
+
         created = await src_helper.create_zip()
         assert created["zip_sha256"]
         assert ".htaccess" in created["manifest"]
@@ -277,19 +334,43 @@ async def test_real_php_zip_create_and_batched_stream_extract(tmp_path):
             off += slen
             pull_slices += 1
         assert pull_slices >= 2
-        assert (dst_dir / remote_pulled).stat().st_size == created["zip_size"]
+        await dst_helper.verify_zip(
+            remote_pulled, expected_sha256=created["zip_sha256"], expected_size=created["zip_size"]
+        )
 
-        # Verify SHA-256 mismatch error reports actual_size and expected_size
-        with pytest.raises(RuntimeError) as bad_exc:
+        pulled_path = dst_dir / remote_pulled
+        archive = pulled_path.read_bytes()
+        corrupted = bytes([archive[0] ^ 1]) + archive[1:]
+        pulled_path.write_bytes(corrupted)
+        with pytest.raises(RuntimeError, match="HTTP 422.*SHA-256 mismatch") as bad_exc:
+            await dst_helper.verify_zip(
+                remote_pulled, expected_sha256=created["zip_sha256"], expected_size=created["zip_size"]
+            )
+        assert f"actual_size={created['zip_size']}, expected_size={created['zip_size']}" in str(bad_exc.value)
+        assert not pulled_path.exists()
+
+        # A publish conflict must restore any pre-existing files and remove the failed attempt.
+        conflict_zip = dst_helper.target_zip_name
+        await dst_helper.upload_zip_chunked(conflict_zip, local_zip)
+        (dst_dir / "index.php").mkdir()
+        with pytest.raises(RuntimeError, match="Target path conflicts with archive"):
+            await dst_helper.extract_zip(conflict_zip, expected_sha256=created["zip_sha256"])
+        assert (dst_dir / ".htaccess").read_text() == "# default read-only htaccess"
+        assert not (dst_dir / "wp-config.php").exists()
+        assert not (dst_dir / conflict_zip).exists()
+        assert not (dst_dir / f"{conflict_zip}.unpack").exists()
+        (dst_dir / "index.php").rmdir()
+
+        pulled_path.write_bytes(corrupted)
+        with pytest.raises(RuntimeError, match="HTTP 422.*SHA-256 mismatch"):
             await dst_helper.extract_zip(
                 remote_pulled,
                 start=0,
                 limit=2,
-                expected_sha256="0" * 64,
+                expected_sha256=created["zip_sha256"],
                 expected_size=created["zip_size"],
             )
-        assert f"actual_size={created['zip_size']}, expected_size={created['zip_size']}" in str(bad_exc.value)
-        assert not (dst_dir / remote_pulled).exists()
+        assert not pulled_path.exists()
 
         # Batched extraction (limit=2 forces multiple batches)
         dst_manifest = {}
@@ -320,8 +401,164 @@ async def test_real_php_zip_create_and_batched_stream_extract(tmp_path):
         assert not (dst_dir / ".well-known" / "test.txt").exists()
         assert dst_manifest == created["manifest"]
 
+        # The source and target budgets both rule out a single archive. A transient
+        # source write failure forces the planner to shrink its first selection.
+        (src_dir / "a.txt").write_bytes(b"a" * 800)
+        (src_dir / "b.txt").write_bytes(b"b" * 800)
+        (src_dir / "c.txt").write_bytes(b"c" * 600)
+        (src_dir / "d.txt").write_bytes(b"d" * 600)
+        (src_dir / "empty-dir").mkdir()
+        inventory = await src_helper.zip_inventory()
+        assert inventory["entries"]["empty-dir"] == -1
+        assert ".well-known" not in inventory["entries"]
+        site_size = sum(max(size, 0) for size in inventory["entries"].values())
+
+        class QuotaAdapter:
+            def __init__(self, available):
+                self.available = available
+
+            async def get_account_free_bytes(self, account_id):
+                return self.available
+
+        db_path = tmp_path / "orchestrator.db"
+        store = StateStore(db_path)
+        server = store.create_server("Test", ServerAuth(panel_type="cpanel", host="test.example"))
+        plan = MigrationPlan(
+            source_detail=AccountDetail(summary=AccountSummary(username="site", primary_domain="test.example")),
+            source_panel="cpanel", target_panel="cpanel", target_username="site", target_domain="test.example",
+        )
+        job_id = store.create_migration_job(server, server, "site", "site", "test.example", "", "auto_generate", plan)
+        stage_id = store.get_file_checkpoint(job_id, create=True)["stage_id"]
+        stage = dst_dir / f"_hs_stage_{stage_id}"
+
+        def deploy_target_helper():
+            helper = PhpHelperClient(None, dst_helper.domain)
+            helper.use_zip_checkpoint(stage_id)
+            (dst_dir / helper.filename).write_text(helper.render_script())
+            return helper
+
+        # A response can be lost after PHP has staged only part of an archive.
+        partial_receiver = deploy_target_helper()
+        await partial_receiver.ping()
+        await partial_receiver.upload_zip_chunked(partial_receiver.target_zip_name, local_zip)
+        extraction = {"batch": 99, "expected_sha256": created["zip_sha256"], "expected_size": created["zip_size"]}
+        first_window = await partial_receiver.extract_zip(partial_receiver.target_zip_name, limit=1, **extraction)
+        assert not first_window["done"]
+        replay = await partial_receiver.extract_zip(partial_receiver.target_zip_name, limit=2, **extraction)
+        assert replay["next_index"] == 2
+        assert replay["manifest"].items() >= first_window["manifest"].items()
+        await partial_receiver.discard_zip_batches([99])
+        await partial_receiver.cleanup()
+
+        messages = []
+        original_create = src_helper.create_zip
+        selections = []
+        published_batches = []
+
+        async def create_batch(paths):
+            selections.append(paths)
+            if len(selections) == 1:
+                assert len(paths) > 1
+                raise SourceZipWriteError("Source quota exceeded")
+            return await original_create(paths)
+
+        async def run_transfer(orchestrator, receiver):
+            await receiver.ping()
+            monkeypatch.setattr(orchestrator, "_log", lambda job_id, message, *args, **kwargs: messages.append(message))
+            return await orchestrator._transfer_zip_batches(
+                job_id, src_helper, receiver, QuotaAdapter(2700), QuotaAdapter(site_size + 1050),
+                "source", "target", receiver.domain, {"src": None, "dst": None}, threading.Event(), [],
+                checkpoint=orchestrator.store.get_file_checkpoint(job_id),
+            )
+
+        first_receiver = deploy_target_helper()
+        original_extract = first_receiver.extract_zip
+        extract_limits = []
+
+        async def lose_extract_response(zip_name, *, start=0, limit=0, expected_sha256="", expected_size=0, batch=None):
+            response = await original_extract(
+                zip_name, start=start, limit=limit, expected_sha256=expected_sha256,
+                expected_size=expected_size, batch=batch,
+            )
+            extract_limits.append(limit)
+            if len(extract_limits) == 1:
+                assert response["done"]
+                raise PhpHelperRetryableError("Lost the completed extraction response")
+            return response
+
+        monkeypatch.setattr(first_receiver, "extract_zip", lose_extract_response)
+        first_app = MigrationOrchestrator(store)
+        original_transfer = first_app._transfer_zip_archive
+
+        async def lose_batch_response(*args, **kwargs):
+            await original_transfer(*args, **kwargs)
+            raise httpx.ReadTimeout("Lost the response after staging")
+
+        monkeypatch.setattr(src_helper, "create_zip", create_batch)
+        monkeypatch.setattr(first_app, "_transfer_zip_archive", lose_batch_response)
+        with pytest.raises(httpx.ReadTimeout, match="after staging"):
+            await run_transfer(first_app, first_receiver)
+        assert extract_limits == [64, 32]
+        assert any("Retrying extraction of ZIP batch" in message for message in messages)
+        await first_receiver.cleanup()
+        assert not (dst_dir / first_receiver.filename).exists()
+        assert (stage / "batch.0" / "index").is_file()
+        assert not (dst_dir / "a.txt").exists()
+        orphan_archive = dst_dir / first_receiver.target_zip_name
+        orphan_part = dst_dir / (first_receiver.target_zip_name + ".part")
+        orphan_archive.write_bytes(b"An archive left behind by an interrupted worker")
+        orphan_part.write_bytes(b"An incomplete slice")
+
+        second_receiver = deploy_target_helper()
+        original_publish = second_receiver.publish_zip_batches
+
+        async def lose_publish_response(batch_ids):
+            assert not (dst_dir / "a.txt").exists()
+            assert not (dst_dir / "b.txt").exists()
+            assert not (dst_dir / second_receiver.target_zip_name).exists()
+            assert not orphan_archive.exists() and not orphan_part.exists()
+            assert (stage / "batch.0" / "index").is_file()
+            published_batches.extend(batch_ids)
+            await original_publish(batch_ids)
+            raise httpx.ReadTimeout("Lost the response after publishing")
+
+        monkeypatch.setattr(second_receiver, "publish_zip_batches", lose_publish_response)
+        with pytest.raises(httpx.ReadTimeout, match="after publishing"):
+            await run_transfer(MigrationOrchestrator(StateStore(db_path)), second_receiver)
+        await second_receiver.cleanup()
+        assert (stage / "published").is_file()
+        assert len(selections[1]) == len(selections[0]) // 2
+        assert len(published_batches) == len(selections) - 1
+        assert len(published_batches) > 1
+        assert not set(selections[1]).intersection(path for paths in selections[2:] for path in paths)
+        assert any("Retrying ZIP batch" in message for message in messages)
+        assert any("Resuming file transfer with 1 verified ZIP batches" in message for message in messages)
+
+        third_receiver = deploy_target_helper()
+        before = len(selections)
+        relayed = await run_transfer(MigrationOrchestrator(StateStore(db_path)), third_receiver)
+        await third_receiver.cleanup()
+        assert len(selections) == before
+        assert not stage.exists()
+        assert relayed["manifest"] == relayed["dst_manifest"]
+        assert relayed["bytes_copied"] == site_size
+        assert "wp-config.php" in relayed["configs"]
+        assert (dst_dir / "a.txt").read_bytes() == b"a" * 800
+        assert (dst_dir / "b.txt").read_bytes() == b"b" * 800
+        assert (dst_dir / "empty-dir").is_dir()
+        store.update_step(job_id, "transfer_files", status="done")
+        assert store.get_file_checkpoint(job_id) is None
+
+        # An interrupted batch leaves only attempt-owned staging, which cleanup removes.
+        await dst_helper.upload_zip_chunked(conflict_zip, local_zip)
+        first = await dst_helper.extract_zip(conflict_zip, limit=1, expected_sha256=created["zip_sha256"])
+        assert not first["done"]
+        assert (dst_dir / f"{conflict_zip}.unpack").is_dir()
         await src_helper.cleanup()
         await dst_helper.cleanup()
+        assert not (dst_dir / conflict_zip).exists()
+        assert not (dst_dir / f"{conflict_zip}.unpack").exists()
+        assert (dst_dir / "index.php").read_text() == "<?php echo 'hello';\n"
     finally:
         for p in (src_proc, dst_proc):
             p.terminate()

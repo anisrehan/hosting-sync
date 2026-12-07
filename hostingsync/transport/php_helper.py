@@ -3,6 +3,7 @@ import base64
 import gzip
 import hashlib
 from pathlib import Path
+import re
 import secrets
 import threading
 import time
@@ -12,9 +13,23 @@ import httpx
 from hostingsync.core.models import FtpCredentials
 from hostingsync.transport.ftp_relay import FtpClient
 
+
+class TargetZipWriteError(RuntimeError):
+    """The destination could not write the archive or its staged files."""
+
+
+class SourceZipWriteError(RuntimeError):
+    """The source could not create a temporary archive."""
+
+
+class PhpHelperRetryableError(RuntimeError):
+    """A helper request timed out or the previous request is still running."""
+
+
 _PHP_HELPER_TEMPLATE = r'''<?php
 define('HS_TOKEN', '__TOKEN__');
 define('HS_EXPIRES', __EXPIRES__);
+define('HS_STAGE_ID', '__STAGE_ID__');
 @set_time_limit(600);
 @ini_set('memory_limit', '512M');
 
@@ -30,12 +45,36 @@ function hs_bundle_name() {
     return '_hs_bundle_' . substr(HS_TOKEN, 0, 16) . '.zip';
 }
 
+function hs_target_zip_path() {
+    return __DIR__ . DIRECTORY_SEPARATOR . '_hs_' . substr(HS_TOKEN, 0, 16) . '.zip';
+}
+
+function hs_batch_stage_path() {
+    return HS_STAGE_ID === '' ? hs_target_zip_path() . '.unpack' : __DIR__ . '/_hs_stage_' . HS_STAGE_ID;
+}
+
+function hs_cleanup_unpack($stage) {
+    if (!is_dir($stage) || is_link($stage) || is_file($stage . '/rollback_failed')) return;
+    foreach (new FilesystemIterator($stage, FilesystemIterator::SKIP_DOTS) as $file) {
+        if ($file->isDir() && !$file->isLink()) {
+            if (preg_match('/^batch\.\d+$/D', $file->getFilename())) hs_cleanup_unpack($file->getPathname());
+        } else {
+            @unlink($file->getPathname());
+        }
+    }
+    @rmdir($stage);
+}
+
 function hs_cleanup_zips() {
     $name = hs_bundle_name();
     foreach ([hs_zip_dir(), __DIR__] as $dir) {
         $p = $dir . DIRECTORY_SEPARATOR . $name;
         if (@is_file($p)) { @unlink($p); }
     }
+    $target = hs_target_zip_path();
+    @unlink($target . '.part');
+    if (!is_file($target . '.unpack/rollback_failed')) @unlink($target);
+    hs_cleanup_unpack($target . '.unpack');
 }
 
 if (time() > HS_EXPIRES) {
@@ -57,6 +96,26 @@ if (!hash_equals(HS_TOKEN, $hdr)) {
 
 $action = isset($_GET['action']) ? $_GET['action'] : (isset($_POST['action']) ? $_POST['action'] : 'ping');
 
+if (HS_STAGE_ID !== '' && (in_array($action, [
+    'zip_extract', 'zip_publish', 'zip_create', 'zip_release', 'zip_pull', 'zip_upload_chunk', 'cleanup',
+], true) || strpos($action, 'zip_checkpoint_') === 0)) {
+    // A request from an exited app process may still be unpacking on the host.
+    $lock_path = __DIR__ . '/_hs_zip_staging.lock';
+    $stage_lock = is_link($lock_path) ? false : @fopen($lock_path, 'c');
+    $lock_mode = in_array($action, ['zip_extract', 'cleanup'], true) ? LOCK_EX | LOCK_NB : LOCK_EX;
+    if (!$stage_lock || !@flock($stage_lock, $lock_mode, $would_block)) {
+        $busy = !empty($would_block);
+        http_response_code($busy ? 409 : 500);
+        header('Content-Type: application/json');
+        echo json_encode([
+            'ok' => false,
+            'code' => $busy ? 'archive_busy' : 'archive_lock_failed',
+            'error' => $busy ? 'The previous archive request is still running' : 'Cannot lock archive staging',
+        ]);
+        exit;
+    }
+}
+
 if ($action === 'cleanup') {
     hs_cleanup_zips();
     @unlink(__FILE__);
@@ -77,6 +136,29 @@ if ($action === 'ping') {
     exit;
 }
 
+if ($action === 'disk_space') {
+    header('Content-Type: application/json');
+    $removed = 0;
+    foreach (new FilesystemIterator(__DIR__, FilesystemIterator::SKIP_DOTS) as $file) {
+        if (!preg_match('/^_hs_[a-f0-9]{16}\.zip(?:\.part|\.unpack)?$/D', $file->getFilename())
+            || $file->isLink() || $file->getMTime() >= time() - 7200) continue;
+        $path = $file->getPathname();
+        if ($file->isDir() && substr($path, -7) === '.unpack') {
+            hs_cleanup_unpack($path);
+            if (!is_dir($path)) $removed++;
+            continue;
+        }
+        $archive = substr($path, -5) === '.part' ? substr($path, 0, -5) : $path;
+        if ($file->isFile() && !is_file($archive . '.unpack/rollback_failed') && @unlink($path)) {
+            hs_cleanup_unpack($archive . '.unpack');
+            $removed++;
+        }
+    }
+    $free = @disk_free_space(__DIR__);
+    echo json_encode(['ok' => true, 'free_bytes' => $free === false ? null : $free, 'removed_archives' => $removed]);
+    exit;
+}
+
 function hs_is_skipped_entry($rel) {
     $clean = ltrim(str_replace('\\', '/', (string)$rel), '/');
     if ($clean === '') return true;
@@ -94,6 +176,79 @@ function hs_is_known_config($rel) {
     return false;
 }
 
+function hs_source_zip_space() {
+    $dir = hs_zip_dir();
+    $free = @disk_free_space($dir);
+    $temp = @stat($dir);
+    $docroot = @stat(__DIR__);
+    return [
+        'zip_free_bytes' => $free === false ? null : $free,
+        'zip_on_docroot_device' => !$temp || !$docroot || $temp['dev'] === $docroot['dev'],
+    ];
+}
+
+function hs_source_entries($base, $paths) {
+    if ($paths !== null) {
+        foreach ($paths as $rel) {
+            if (!is_string($rel) || hs_is_skipped_entry($rel) || strpos($rel, "\\") !== false
+                || array_intersect(explode('/', $rel), ['', '.', '..'])) {
+                throw new RuntimeException('Invalid source archive path');
+            }
+            $full = $base . DIRECTORY_SEPARATOR . $rel;
+            if (realpath($full) !== $full || (!is_file($full) && !is_dir($full))) {
+                throw new RuntimeException('Source path changed while creating ZIP: ' . $rel);
+            }
+            yield $rel => new SplFileInfo($full);
+        }
+        return;
+    }
+    $dir = new RecursiveDirectoryIterator($base, FilesystemIterator::SKIP_DOTS);
+    $filtered = new RecursiveCallbackFilterIterator($dir, function ($item) use ($base) {
+        $rel = substr($item->getPathname(), strlen($base) + 1);
+        return !$item->isLink() && !hs_is_skipped_entry($rel);
+    });
+    foreach (new RecursiveIteratorIterator($filtered, RecursiveIteratorIterator::SELF_FIRST) as $item) {
+        yield substr($item->getPathname(), strlen($base) + 1) => $item;
+    }
+}
+
+if ($action === 'zip_inventory' || $action === 'zip_release') {
+    header('Content-Type: application/json');
+    try {
+        $response = ['ok' => true];
+        if ($action === 'zip_inventory') {
+            $base = realpath(__DIR__);
+            if ($base === false) throw new RuntimeException('Invalid docroot');
+            $entries = [];
+            $fingerprints = [];
+            foreach (hs_source_entries($base, null) as $rel => $item) {
+                if ($item->isDir()) $entries[$rel] = -1;
+                elseif ($item->isFile()) {
+                    $entries[$rel] = $item->getSize();
+                    $fingerprints[$rel] = $item->getMTime() . ':' . $item->getCTime() . ':' . $item->getInode();
+                }
+            }
+            $response['entries'] = (object)$entries;
+            $response['fingerprints'] = (object)$fingerprints;
+        } else {
+            $payload = json_decode(file_get_contents('php://input'), true);
+            $name = $payload['archive'] ?? hs_bundle_name();
+            if (!is_string($name) || !preg_match('/^_hs_bundle_[a-f0-9]{16}\.zip$/D', $name)) {
+                throw new RuntimeException('Invalid source ZIP name');
+            }
+            foreach ([hs_zip_dir(), __DIR__] as $dir) {
+                $path = $dir . DIRECTORY_SEPARATOR . $name;
+                if (is_file($path) && !@unlink($path)) throw new RuntimeException('Cannot release source ZIP');
+            }
+        }
+        echo json_encode($response + hs_source_zip_space(), JSON_THROW_ON_ERROR);
+    } catch (Throwable $error) {
+        http_response_code(500);
+        echo json_encode(['ok' => false, 'error' => $error->getMessage()]);
+    }
+    exit;
+}
+
 if ($action === 'zip_create') {
     header('Content-Type: application/json');
     if (!class_exists('ZipArchive')) {
@@ -107,55 +262,84 @@ if ($action === 'zip_create') {
         echo json_encode(['ok' => false, 'error' => 'Invalid docroot']);
         exit;
     }
-    $zip_path = hs_zip_dir() . DIRECTORY_SEPARATOR . hs_bundle_name();
+    $paths = null;
+    $raw = file_get_contents('php://input');
+    if ($raw !== '') {
+        $payload = json_decode($raw, true);
+        if (!isset($payload['paths']) || !is_array($payload['paths']) || !$payload['paths']) {
+            http_response_code(400);
+            echo json_encode(['ok' => false, 'error' => 'Invalid source ZIP selection']);
+            exit;
+        }
+        $paths = $payload['paths'];
+    }
+    $zip_dir = hs_zip_dir();
+    $owner = function_exists('posix_geteuid') ? posix_geteuid() : @fileowner(__FILE__);
+    foreach (new FilesystemIterator($zip_dir, FilesystemIterator::SKIP_DOTS) as $file) {
+        if (preg_match('/^_hs_bundle_[a-f0-9]{16}\.zip$/D', $file->getFilename())
+            && $file->isFile() && !$file->isLink() && $file->getOwner() === $owner
+            && $file->getMTime() < time() - 7200) {
+            @unlink($file->getPathname());
+        }
+    }
+    $zip_path = $zip_dir . DIRECTORY_SEPARATOR . hs_bundle_name();
     @unlink($zip_path);
     $zip = new ZipArchive();
     if ($zip->open($zip_path, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
         http_response_code(500);
-        echo json_encode(['ok' => false, 'error' => 'Failed to open zip archive for writing']);
+        echo json_encode(['ok' => false, 'code' => 'source_zip_write_failed', 'error' => 'Failed to open zip archive for writing']);
         exit;
     }
-    $self_base = basename(__FILE__);
     $manifest = [];
     $configs_b64 = [];
     $total_bytes = 0;
     $added_count = 0;
-    $it = new RecursiveIteratorIterator(
-        new RecursiveDirectoryIterator($base, FilesystemIterator::SKIP_DOTS),
-        RecursiveIteratorIterator::SELF_FIRST
-    );
-    $base_len = strlen($base) + 1;
-    foreach ($it as $item) {
-        if ($item->isLink()) continue;
-        $full = $item->getPathname();
-        $rel = str_replace(DIRECTORY_SEPARATOR, '/', substr($full, $base_len));
-        if ($rel === $self_base || hs_is_skipped_entry($rel)) continue;
-        if ($item->isDir()) {
-            $zip->addEmptyDir($rel);
-        } elseif ($item->isFile()) {
-            $sz = @filesize($full);
-            if ($sz === false) $sz = 0;
-            $zip->addFile($full, $rel);
-            $added_count++;
-            $manifest[$rel] = ['size' => (int)$sz];
-            $total_bytes += $sz;
-            if (hs_is_known_config($rel) && $sz <= 1048576) {
-                $raw_cfg = @file_get_contents($full);
-                if ($raw_cfg !== false) {
-                    $configs_b64[$rel] = base64_encode($raw_cfg);
+    try {
+        foreach (hs_source_entries($base, $paths) as $rel => $item) {
+            $full = $item->getPathname();
+            if ($item->isDir()) {
+                if (!$zip->addEmptyDir($rel)) throw new RuntimeException('Failed to add directory to source zip: ' . $rel);
+            } elseif ($item->isFile()) {
+                $sz = @filesize($full);
+                if ($sz === false) $sz = 0;
+                if (!$zip->addFile($full, $rel)) {
+                    throw new RuntimeException('Failed to add file to source zip: ' . $rel);
                 }
-            }
-            if ($added_count % 2000 === 0) {
-                $zip->close();
-                if ($zip->open($zip_path) !== true) {
-                    http_response_code(500);
-                    echo json_encode(['ok' => false, 'error' => 'Failed to reopen zip archive during batch flush']);
-                    exit;
+                $added_count++;
+                $manifest[$rel] = ['size' => (int)$sz];
+                $total_bytes += $sz;
+                if (hs_is_known_config($rel) && $sz <= 1048576) {
+                    $raw_cfg = @file_get_contents($full);
+                    if ($raw_cfg !== false) {
+                        $configs_b64[$rel] = base64_encode($raw_cfg);
+                    }
+                }
+                if ($paths === null && $added_count % 2000 === 0) {
+                    if (!$zip->close() || $zip->open($zip_path) !== true) {
+                        @unlink($zip_path);
+                        http_response_code(500);
+                        echo json_encode(['ok' => false, 'error' => 'Failed to reopen zip archive during batch flush']);
+                        exit;
+                    }
                 }
             }
         }
+    } catch (Throwable $error) {
+        @$zip->close();
+        @unlink($zip_path);
+        http_response_code(500);
+        echo json_encode(['ok' => false, 'error' => $error->getMessage()]);
+        exit;
     }
-    $zip->close();
+    if (!@$zip->close()) {
+        @unlink($zip_path);
+        http_response_code(500);
+        echo json_encode([
+            'ok' => false, 'code' => 'source_zip_write_failed',
+            'error' => 'Failed to finish source ZIP. Check available disk space.',
+        ]);
+        exit;
+    }
     $zip_size = @is_file($zip_path) ? (int)@filesize($zip_path) : 0;
     $zip_sha256 = @is_file($zip_path) ? (string)(@hash_file('sha256', $zip_path) ?: '') : '';
     $flags = defined('JSON_INVALID_UTF8_SUBSTITUTE') ? JSON_INVALID_UTF8_SUBSTITUTE : 0;
@@ -166,8 +350,8 @@ if ($action === 'zip_create') {
         'zip_size' => $zip_size,
         'zip_sha256' => $zip_sha256,
         'zip_name' => basename($zip_path),
-        'manifest' => count($manifest) ? $manifest : new stdClass(),
-        'configs_b64' => count($configs_b64) ? $configs_b64 : new stdClass(),
+        'manifest' => (object)$manifest,
+        'configs_b64' => (object)$configs_b64,
     ], $flags);
     exit;
 }
@@ -227,9 +411,192 @@ if ($action === 'zip_download') {
     exit;
 }
 
-if ($action === 'zip_extract') {
+function hs_make_target_dir($root, $relative, &$created) {
+    $path = $root;
+    if ($relative === '.') return;
+    foreach (explode('/', $relative) as $name) {
+        $path .= '/' . $name;
+        if (is_link($path)) throw new RuntimeException('Target directory is a symbolic link: ' . $relative);
+        if (is_dir($path)) continue;
+        if (!@mkdir($path, 0755)) throw new RuntimeException('Cannot create target directory: ' . $relative);
+        $created[] = $path;
+    }
+}
+
+function hs_zip_entries($zip, $stage) {
+    for ($i = 0; $i < $zip->numFiles; $i++) {
+        yield [str_replace('\\', '/', (string)$zip->getNameIndex($i)), $stage . '/file.' . $i];
+    }
+}
+
+function hs_is_safe_archive_path($name) {
+    $trimmed = rtrim($name, '/');
+    return $trimmed !== '' && $name[0] !== '/' && strpos($name, '//') === false
+        && strpos($name, "\\") === false && strpos($name, "\0") === false
+        && !array_intersect(explode('/', $trimmed), ['.', '..']);
+}
+
+function hs_staged_entries($stage, $batch_ids) {
+    foreach ($batch_ids as $batch) {
+        $dir = $stage . '/batch.' . $batch;
+        if (is_link($dir) || is_link($dir . '/index')) {
+            throw new RuntimeException('Invalid staged archive batch: ' . $batch);
+        }
+        $raw = @file_get_contents($dir . '/index');
+        if ($raw === false) throw new RuntimeException('Missing staged archive batch: ' . $batch);
+        $index = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+        $entries = $index['entries'] ?? $index;
+        foreach ($entries as $i => $entry) yield [$entry, $dir . '/file.' . $i];
+    }
+}
+
+function hs_publish_entries($entries, $stage, $base, $checkpoint = false) {
+    $created = [];
+    $published = [];
+    $backups = [];
+    $marker = $stage . '/rollback_failed';
+    if (!@touch($marker)) throw new RuntimeException('Cannot prepare archive publishing');
+    try {
+        foreach ($entries as [$entry, $staged]) {
+            if (!hs_is_safe_archive_path($entry)) throw new RuntimeException('Unsafe path in staged archive');
+            if (hs_is_skipped_entry($entry)) continue;
+            if (substr($entry, -1) === '/') {
+                hs_make_target_dir($base, rtrim($entry, '/'), $created);
+                continue;
+            }
+            if (!is_file($staged) || is_link($staged)) throw new RuntimeException('Invalid staged file: ' . $entry);
+            hs_make_target_dir($base, dirname($entry), $created);
+            $target = $base . '/' . $entry;
+            if (isset($published[$target])) throw new RuntimeException('Duplicate file in archive: ' . $entry);
+            if (is_link($target) || is_dir($target)) throw new RuntimeException('Target path conflicts with archive: ' . $entry);
+            if (file_exists($target)) {
+                $backup = $stage . '/backup.' . count($backups);
+                if (!@rename($target, $backup)) throw new RuntimeException('Cannot back up existing file: ' . $entry);
+                $backups[$target] = $backup;
+            }
+            if (!@rename($staged, $target)) throw new RuntimeException('Cannot publish staged file: ' . $entry);
+            $published[$target] = $staged;
+        }
+        if ($checkpoint && !@rename($marker, $stage . '/published')) {
+            throw new RuntimeException('Cannot record archive publication');
+        }
+    } catch (Throwable $error) {
+        $restored = true;
+        foreach (array_reverse($published, true) as $path => $staged) {
+            if ($checkpoint) {
+                if (!@rename($path, $staged)) $restored = false;
+            } elseif (!isset($backups[$path]) && !@unlink($path)) {
+                $restored = false;
+            }
+        }
+        foreach ($backups as $path => $backup) {
+            if (!@rename($backup, $path)) $restored = false;
+        }
+        foreach (array_reverse($created) as $path) @rmdir($path);
+        if (!$restored) throw new RuntimeException($error->getMessage() . '; recovery files retained in ' . basename($stage));
+        @unlink($marker);
+        throw $error;
+    }
+    if (!$checkpoint) @unlink($marker);
+}
+
+class HsZipWriteError extends RuntimeException {}
+
+function hs_batch_receipt($dir) {
+    if (!is_dir($dir) || is_link($dir) || is_link($dir . '/index')) return null;
+    $raw = @file_get_contents($dir . '/index');
+    $index = $raw === false ? null : json_decode($raw, true);
+    if (!isset($index['sha256'], $index['sizes'])) return null;
+    foreach ($index['sizes'] as $i => $size) {
+        if ($size === null) continue;
+        $file = $dir . '/file.' . $i;
+        if (is_link($file) || !is_file($file) || @filesize($file) !== $size) return null;
+    }
+    return $index;
+}
+
+if (in_array($action, ['zip_checkpoint_status', 'zip_checkpoint_discard', 'zip_checkpoint_release'], true)) {
     header('Content-Type: application/json');
-    if (!class_exists('ZipArchive')) {
+    try {
+        $stage = hs_batch_stage_path();
+        if (HS_STAGE_ID === '' || is_link($stage) || is_file($stage . '/rollback_failed')) {
+            throw new RuntimeException('Archive staging requires recovery: ' . basename($stage));
+        }
+        $published = is_file($stage . '/published');
+        $response = ['ok' => true, 'published' => $published];
+        if ($action === 'zip_checkpoint_status') {
+            $payload = json_decode(file_get_contents('php://input'), true);
+            $old_archive = $payload['archive'] ?? '';
+            if ($old_archive !== '') {
+                if (!is_string($old_archive) || !preg_match('/^_hs_[a-f0-9]{16}\.zip$/D', $old_archive)) {
+                    throw new RuntimeException('Invalid previous target ZIP name');
+                }
+                foreach ([$old_archive, $old_archive . '.part'] as $name) {
+                    $path = __DIR__ . DIRECTORY_SEPARATOR . $name;
+                    if (is_file($path) && !@unlink($path)) throw new RuntimeException('Cannot release previous target ZIP');
+                }
+            }
+            $batches = [];
+            if (is_dir($stage) && !$published) {
+                foreach (new FilesystemIterator($stage, FilesystemIterator::SKIP_DOTS) as $item) {
+                    if (preg_match('/^batch\.(\d+)$/D', $item->getFilename(), $m)) {
+                        $batches[(int)$m[1]] = hs_batch_receipt($item->getPathname())['sha256'] ?? null;
+                    }
+                }
+            }
+            $response['batches'] = (object)$batches;
+        } elseif ($action === 'zip_checkpoint_discard' && !$published) {
+            $payload = json_decode(file_get_contents('php://input'), true);
+            foreach (($payload['batch_ids'] ?? []) as $batch) {
+                if (!is_int($batch) || $batch < 0) throw new RuntimeException('Invalid archive batch');
+                $dir = $stage . '/batch.' . $batch;
+                hs_cleanup_unpack($dir);
+                if (file_exists($dir) || is_link($dir)) throw new RuntimeException('Cannot clear incomplete archive batch');
+            }
+        } elseif ($action === 'zip_checkpoint_release' && $published) {
+            hs_cleanup_unpack($stage);
+            if (is_dir($stage)) throw new RuntimeException('Cannot release published archive staging');
+        }
+        echo json_encode($response, JSON_THROW_ON_ERROR);
+    } catch (Throwable $error) {
+        http_response_code(500);
+        echo json_encode(['ok' => false, 'error' => $error->getMessage()]);
+    }
+    exit;
+}
+
+if ($action === 'zip_publish') {
+    header('Content-Type: application/json');
+    $payload = json_decode(file_get_contents('php://input'), true);
+    $batch_count = $payload['batch_count'] ?? 0;
+    $stage = hs_batch_stage_path();
+    try {
+        $base = realpath(__DIR__);
+        if ($base === false || !is_dir($stage) || is_link($stage) || is_file($stage . '/rollback_failed')) {
+            throw new RuntimeException('Invalid staged archive publication');
+        }
+        if (HS_STAGE_ID !== '' && is_file($stage . '/published')) {
+            echo json_encode(['ok' => true]);
+            exit;
+        }
+        $batch_ids = $payload['batch_ids'] ?? (is_int($batch_count) && $batch_count > 0 ? range(0, $batch_count - 1) : []);
+        if (!is_array($batch_ids) || !$batch_ids) throw new RuntimeException('No staged archive batches supplied');
+        foreach ($batch_ids as $batch) {
+            if (!is_int($batch) || $batch < 0) throw new RuntimeException('Invalid archive batch');
+        }
+        hs_publish_entries(hs_staged_entries($stage, $batch_ids), $stage, $base, HS_STAGE_ID !== '');
+        if (HS_STAGE_ID === '') hs_cleanup_unpack($stage);
+        echo json_encode(['ok' => true]);
+    } catch (Throwable $error) {
+        http_response_code(500);
+        echo json_encode(['ok' => false, 'error' => $error->getMessage()]);
+    }
+    exit;
+}
+
+if ($action === 'zip_extract' || $action === 'zip_verify') {
+    header('Content-Type: application/json');
+    if ($action === 'zip_extract' && !class_exists('ZipArchive')) {
         http_response_code(500);
         echo json_encode(['ok' => false, 'error' => 'ZipArchive extension not installed']);
         exit;
@@ -241,32 +608,78 @@ if ($action === 'zip_extract') {
     $limit = isset($payload['limit']) ? max(0, (int)$payload['limit']) : 0;
     $expected_sha256 = isset($payload['expected_sha256']) ? trim((string)$payload['expected_sha256']) : '';
     $expected_size = isset($payload['expected_size']) ? max(0, (int)$payload['expected_size']) : 0;
+    $batch = $payload['batch'] ?? null;
     if (!preg_match('/^_hs_[a-f0-9]+\.zip$/', $zip_name)) {
         http_response_code(400);
         echo json_encode(['ok' => false, 'error' => 'Invalid zip_name']);
         exit;
     }
     $zip_path = __DIR__ . DIRECTORY_SEPARATOR . $zip_name;
+    if ($batch !== null && (!is_int($batch) || $batch < 0 || $zip_path !== hs_target_zip_path())) {
+        http_response_code(400);
+        echo json_encode(['ok' => false, 'error' => 'Invalid archive batch']);
+        exit;
+    }
+    $resumable = $batch !== null && HS_STAGE_ID !== '';
+    $root_stage = $batch === null ? $zip_path . '.unpack' : hs_batch_stage_path();
+    $stage = $batch === null ? $root_stage : $root_stage . '/batch.' . $batch;
+    $archive_id = $zip_name . ':' . strtolower($expected_sha256);
+    $known_archive = false;
+    if ($resumable && is_dir($stage) && !is_link($root_stage) && !is_link($stage)) {
+        $known_archive = @file_get_contents($stage . '/archive') === $archive_id;
+        if ($known_archive && is_file($stage . '/index')) {
+            $receipt = hs_batch_receipt($stage);
+            if ($receipt !== null && $receipt['sha256'] === $expected_sha256) {
+                $manifest = [];
+                foreach ($receipt['sizes'] as $i => $size) {
+                    if ($size !== null) $manifest[$receipt['entries'][$i]] = ['size' => $size];
+                }
+                if (is_file($zip_path) && !@unlink($zip_path)) {
+                    http_response_code(500);
+                    echo json_encode(['ok' => false, 'error' => 'Cannot release staged ZIP on the target']);
+                    exit;
+                }
+                $total = count($receipt['entries']);
+                echo json_encode([
+                    'ok' => true, 'files' => count($manifest), 'extracted' => $total, 'next_index' => $total,
+                    'total' => $total, 'done' => true, 'manifest' => (object)$manifest, 'errors' => [],
+                ]);
+                exit;
+            }
+        }
+    }
+    if ($resumable && (!preg_match('/^[a-f0-9]{64}$/iD', $expected_sha256) || (!$known_archive && $start > 0))) {
+        http_response_code(409);
+        echo json_encode(['ok' => false, 'error' => 'ZIP extraction checkpoint does not match the archive']);
+        exit;
+    }
     if (!@is_file($zip_path)) {
         http_response_code(404);
         echo json_encode(['ok' => false, 'error' => 'Uploaded zip archive not found']);
         exit;
     }
-    if ($start === 0 && $expected_sha256 !== '') {
-        $actual_sha256 = (string)(@hash_file('sha256', $zip_path) ?: '');
-        if (!hash_equals(strtolower($expected_sha256), strtolower($actual_sha256))) {
-            $actual_size = (int)(@filesize($zip_path) ?: 0);
+    if ($action === 'zip_verify' || ($start === 0 && !$known_archive)) {
+        $actual_size = (int)(@filesize($zip_path) ?: 0);
+        $actual_sha256 = $expected_sha256 !== '' ? (string)(@hash_file('sha256', $zip_path) ?: '') : '';
+        $error = '';
+        if ($expected_sha256 !== '' && !hash_equals(strtolower($expected_sha256), $actual_sha256)) {
+            $error = 'Zip archive SHA-256 mismatch (expected '
+                . substr($expected_sha256, 0, 12) . '..., got '
+                . substr($actual_sha256, 0, 12) . '..., actual_size='
+                . $actual_size . ', expected_size=' . $expected_size . ')';
+        } elseif ($expected_size > 0 && $actual_size !== $expected_size) {
+            $error = 'Zip archive size mismatch (actual_size=' . $actual_size . ', expected_size=' . $expected_size . ')';
+        }
+        if ($error !== '') {
             @unlink($zip_path);
             http_response_code(422);
-            echo json_encode([
-                'ok' => false,
-                'error' => 'Zip archive SHA-256 mismatch (expected '
-                    . substr($expected_sha256, 0, 12) . '..., got '
-                    . substr($actual_sha256, 0, 12) . '..., actual_size='
-                    . $actual_size . ', expected_size=' . $expected_size . ')',
-            ]);
+            echo json_encode(['ok' => false, 'error' => $error]);
             exit;
         }
+    }
+    if ($action === 'zip_verify') {
+        echo json_encode(['ok' => true]);
+        exit;
     }
     $zip = new ZipArchive();
     if ($zip->open($zip_path) !== true) {
@@ -275,11 +688,11 @@ if ($action === 'zip_extract') {
         exit;
     }
     $num = (int)$zip->numFiles;
-    if ($start === 0) {
+    if ($start === 0 && !$known_archive) {
         for ($i = 0; $i < $num; $i++) {
             $entry = $zip->getNameIndex($i);
             $norm = str_replace('\\', '/', (string)$entry);
-            if (strpos($norm, '..') !== false || substr($norm, 0, 1) === '/') {
+            if (!hs_is_safe_archive_path($norm)) {
                 $zip->close();
                 @unlink($zip_path);
                 http_response_code(400);
@@ -312,62 +725,91 @@ if ($action === 'zip_extract') {
         exit;
     }
     $end = ($limit > 0) ? min($num, $start + $limit) : $num;
-    $self_base = basename(__FILE__);
     $manifest = [];
-    $errors = [];
     $extracted_count = 0;
-    for ($i = $start; $i < $end; $i++) {
-        $entry = $zip->getNameIndex($i);
-        if ($entry === false) {
-            continue;
+    try {
+        if ($batch !== null && ((!is_dir($root_stage) && !@mkdir($root_stage, 0700)) || is_link($root_stage))) {
+            throw new HsZipWriteError('Cannot create migration staging directory');
         }
-        $norm = ltrim(str_replace('\\', '/', (string)$entry), '/');
-        if ($norm === '' || strpos($norm, '..') !== false || $norm === $self_base || hs_is_skipped_entry($norm)) {
-            continue;
+        if ($start === 0 && !$known_archive && !@mkdir($stage, 0700)) {
+            if ($batch !== null && is_file($stage . '/index')) throw new RuntimeException('Archive batch already staged');
+            throw new HsZipWriteError('Cannot create archive staging directory');
         }
-        $full = $base . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, rtrim($norm, '/'));
-        if (substr($norm, -1) === '/') {
-            if (!@is_dir($full)) {
-                @mkdir($full, 0755, true);
-            }
+        if (!is_dir($stage) || is_link($stage)) throw new RuntimeException('Archive staging directory is missing');
+        if ($resumable && !$known_archive && @file_put_contents($stage . '/archive', $archive_id) !== strlen($archive_id)) {
+            throw new HsZipWriteError('Cannot record archive extraction state');
+        }
+        $deadline = microtime(true) + 8;
+        for ($i = $start; $i < $end; $i++) {
+            if ($resumable && $i > $start && microtime(true) >= $deadline) break;
+            $entry = $zip->getNameIndex($i);
+            $norm = str_replace('\\', '/', (string)$entry);
+            if (hs_is_skipped_entry($norm)) continue;
             $extracted_count++;
-            continue;
-        }
-        if (@is_dir($full)) {
-            continue;
-        }
-        $parent = dirname($full);
-        if ($parent && !@is_dir($parent)) {
-            @mkdir($parent, 0755, true);
-        }
-        if (@is_file($full) && !@is_writable($full)) {
-            @chmod($full, 0644);
-        }
-        $in = $zip->getStream($entry);
-        if ($in === false) {
-            $errors[] = $norm . ': failed to open zip entry stream';
-            continue;
-        }
-        $out = @fopen($full, 'wb');
-        if ($out === false) {
+            if (substr($norm, -1) === '/') continue;
+            $stat = $zip->statIndex($i);
+            if ($stat === false) throw new RuntimeException('Cannot inspect archive entry: ' . $norm);
+            $file = $stage . '/file.' . $i;
+            if ($resumable && !is_link($file) && is_file($file) && @filesize($file) === $stat['size']) {
+                $manifest[$norm] = ['size' => $stat['size']];
+                continue;
+            }
+            $temp = $resumable ? $file . '.part' : $file;
+            if ($resumable) @unlink($temp);
+            $in = $zip->getStream($entry);
+            if ($in === false) throw new RuntimeException('Cannot read archive entry: ' . $norm);
+            $out = @fopen($temp, 'xb');
+            if ($out === false) {
+                fclose($in);
+                throw new HsZipWriteError('Cannot stage archive entry: ' . $norm);
+            }
+            $written = @stream_copy_to_stream($in, $out);
             fclose($in);
-            $last_err = error_get_last();
-            $why = ($last_err && isset($last_err['message'])) ? $last_err['message'] : 'cannot open target file for writing';
-            $errors[] = $norm . ': ' . $why;
-            continue;
+            $closed = fclose($out);
+            if (!$closed || $written !== $stat['size'] || ($resumable && !@rename($temp, $file))) {
+                throw new HsZipWriteError('Incomplete write while unpacking: ' . $norm);
+            }
+            $manifest[$norm] = ['size' => $written];
         }
-        stream_copy_to_stream($in, $out);
-        fclose($in);
-        fclose($out);
-        $extracted_count++;
-        if (@is_file($full)) {
-            $manifest[$norm] = ['size' => (int)(@filesize($full) ?: 0)];
+        $end = $i;
+        $done = ($end >= $num);
+        if ($done && $batch === null) hs_publish_entries(hs_zip_entries($zip, $stage), $stage, $base);
+        if ($done && $batch !== null) {
+            $entries = [];
+            foreach (hs_zip_entries($zip, $stage) as [$entry, $unused]) $entries[] = $entry;
+            $sizes = [];
+            foreach ($entries as $i => $entry) {
+                $sizes[] = hs_is_skipped_entry($entry) || substr($entry, -1) === '/'
+                    ? null : $zip->statIndex($i)['size'];
+            }
+            $index = json_encode(['entries' => $entries, 'sizes' => $sizes, 'sha256' => $expected_sha256], JSON_THROW_ON_ERROR);
+            if (@file_put_contents($stage . '/index.part', $index) !== strlen($index)
+                || !@rename($stage . '/index.part', $stage . '/index')) {
+                throw new HsZipWriteError('Cannot write staged archive index');
+            }
         }
+    } catch (Throwable $error) {
+        $zip->close();
+        if (!is_file($stage . '/rollback_failed')) @unlink($zip_path);
+        if ($batch === null || !is_file($stage . '/index') || $error instanceof HsZipWriteError) {
+            hs_cleanup_unpack($stage);
+        }
+        http_response_code(500);
+        $response = ['ok' => false, 'error' => $error->getMessage()];
+        if ($error instanceof HsZipWriteError && !file_exists($zip_path) && !is_dir($stage)) {
+            $response['code'] = 'target_zip_write_failed';
+        }
+        echo json_encode($response);
+        exit;
     }
     $zip->close();
-    $done = ($end >= $num);
     if ($done) {
-        @unlink($zip_path);
+        if (!@unlink($zip_path) && is_file($zip_path) && $batch !== null) {
+            http_response_code(500);
+            echo json_encode(['ok' => false, 'error' => 'Cannot release staged ZIP on the target']);
+            exit;
+        }
+        if ($batch === null) hs_cleanup_unpack($stage);
     }
     $flags = defined('JSON_INVALID_UTF8_SUBSTITUTE') ? JSON_INVALID_UTF8_SUBSTITUTE : 0;
     echo json_encode([
@@ -377,8 +819,8 @@ if ($action === 'zip_extract') {
         'next_index' => $end,
         'total' => $num,
         'done' => $done,
-        'manifest' => count($manifest) ? $manifest : new stdClass(),
-        'errors' => $errors,
+        'manifest' => (object)$manifest,
+        'errors' => [],
     ], $flags);
     exit;
 }
@@ -500,10 +942,15 @@ if ($action === 'zip_pull') {
         echo json_encode(['ok' => false, 'error' => 'Failed to seek target zip file']);
         exit;
     }
-    stream_copy_to_stream($in_part, $out_dest);
+    $written = @stream_copy_to_stream($in_part, $out_dest);
     fclose($in_part);
-    fclose($out_dest);
+    $closed = fclose($out_dest);
     @unlink($part);
+    if ($written !== $got || !$closed) {
+        http_response_code(500);
+        echo json_encode(['ok' => false, 'error' => 'Failed to write complete zip slice']);
+        exit;
+    }
     $sz = @is_file($dest) ? (int)@filesize($dest) : 0;
     echo json_encode(['ok' => true, 'written' => $got, 'bytes' => $sz]);
     exit;
@@ -525,12 +972,26 @@ if ($action === 'zip_upload_chunk') {
         echo json_encode(['ok' => false, 'error' => 'Failed to read chunk']);
         exit;
     }
+    $length = strlen($chunk);
+    if (isset($_SERVER['CONTENT_LENGTH']) && $length !== (int)$_SERVER['CONTENT_LENGTH']) {
+        http_response_code(400);
+        echo json_encode(['ok' => false, 'error' => 'Incomplete zip chunk body']);
+        exit;
+    }
     $dest = __DIR__ . DIRECTORY_SEPARATOR . $zip_name;
     $mode = ($offset === 0) ? 'wb' : 'c+b';
     $fh = @fopen($dest, $mode);
     if (!$fh) {
+        $response = ['ok' => false, 'error' => 'Cannot open zip chunk destination'];
+        if (!file_exists($dest) || @unlink($dest)) $response['code'] = 'target_zip_write_failed';
         http_response_code(500);
-        echo json_encode(['ok' => false, 'error' => 'Cannot open zip chunk destination']);
+        echo json_encode($response);
+        exit;
+    }
+    if ($offset > 0 && $offset > (fstat($fh)['size'] ?? 0)) {
+        fclose($fh);
+        http_response_code(409);
+        echo json_encode(['ok' => false, 'error' => 'Zip chunk offset exceeds the saved archive size']);
         exit;
     }
     if ($offset > 0 && fseek($fh, $offset) !== 0) {
@@ -539,10 +1000,20 @@ if ($action === 'zip_upload_chunk') {
         echo json_encode(['ok' => false, 'error' => 'Failed to seek zip destination']);
         exit;
     }
-    $written = fwrite($fh, $chunk);
-    fclose($fh);
+    $written = @fwrite($fh, $chunk);
+    $closed = fclose($fh);
     $sz = @is_file($dest) ? (int)@filesize($dest) : 0;
-    echo json_encode(['ok' => true, 'written' => (int)$written, 'size' => $sz]);
+    if (!$closed || $written !== $length || $sz !== $offset + $length) {
+        http_response_code(500);
+        $response = [
+            'ok' => false, 'error' => 'Incomplete zip chunk write',
+            'written' => $written, 'size' => $sz,
+        ];
+        if (!file_exists($dest) || @unlink($dest)) $response['code'] = 'target_zip_write_failed';
+        echo json_encode($response);
+        exit;
+    }
+    echo json_encode(['ok' => true, 'written' => $written, 'size' => $sz]);
     exit;
 }
 
@@ -685,13 +1156,16 @@ echo json_encode(['ok' => false, 'error' => 'Unknown action']);
 '''
 
 
-def render_php_helper(token: str, ttl_seconds: int = 3600) -> str:
+def render_php_helper(token: str, ttl_seconds: int = 3600, *, stage_id: str = "") -> str:
     """Render a short-lived, token-guarded PHP helper script."""
+    if stage_id and not re.fullmatch(r"[a-f0-9]{32}", stage_id):
+        raise ValueError("Invalid archive stage ID.")
     expires = int(time.time()) + ttl_seconds
     return (
         _PHP_HELPER_TEMPLATE
         .replace("__TOKEN__", token)
         .replace("__EXPIRES__", str(expires))
+        .replace("__STAGE_ID__", stage_id)
     )
 
 
@@ -714,9 +1188,25 @@ class PhpHelperClient:
         self._uploaded = False
         self._base_url: Optional[str] = None
         self._base_headers: dict[str, str] = {}
+        self._stage_id = ""
 
     def render_script(self) -> str:
-        return render_php_helper(self.token)
+        return render_php_helper(self.token, stage_id=self._stage_id)
+
+    def use_zip_checkpoint(self, stage_id: str) -> None:
+        self._stage_id = stage_id
+
+    @property
+    def target_zip_name(self) -> str:
+        return f"_hs_{self.token[:16]}.zip"
+
+    @property
+    def source_zip_name(self) -> str:
+        return f"_hs_bundle_{self.token[:16]}.zip"
+
+    async def prepare_destination(self) -> dict:
+        resp = await self._request("POST", "disk_space")
+        return resp.json()
 
     def mark_deployed(self) -> None:
         self._uploaded = True
@@ -764,11 +1254,15 @@ class PhpHelperClient:
         data: Optional[dict] = None,
         files: Optional[dict] = None,
         json_body: Optional[dict] = None,
+        read_timeout: Optional[float] = None,
     ) -> httpx.Response:
         candidates = self._candidates()
         last_exc: Optional[Exception] = None
+        timeout = self._helper_timeout()
+        if read_timeout is not None:
+            timeout.read = read_timeout
         async with httpx.AsyncClient(
-            verify=False, timeout=self._helper_timeout(), transport=self._transport
+            verify=False, timeout=timeout, transport=self._transport
         ) as client:
             for url, extra_hdrs in candidates:
                 headers = {"X-HS-Token": self.token, **extra_hdrs}
@@ -791,27 +1285,60 @@ class PhpHelperClient:
                     self._base_headers = extra_hdrs
                     return resp
                 detail = resp.text[:200]
+                error_type = (
+                    PhpHelperRetryableError
+                    if action == "zip_extract" and resp.status_code in (408, 429, 502, 503, 504)
+                    else RuntimeError
+                )
                 try:
                     j = resp.json()
-                    if isinstance(j, dict) and j.get("error"):
-                        detail = str(j["error"])
+                    if isinstance(j, dict):
+                        detail = str(j.get("error") or detail)
+                        if j.get("code") == "target_zip_write_failed":
+                            error_type = TargetZipWriteError
+                        elif j.get("code") == "source_zip_write_failed":
+                            error_type = SourceZipWriteError
+                        elif j.get("code") == "archive_busy":
+                            error_type = PhpHelperRetryableError
                 except Exception:
                     pass
-                if self._base_url:
-                    raise RuntimeError(
+                if error_type is not RuntimeError or self._base_url:
+                    raise error_type(
                         f"PHP helper {action} failed on {self.domain} (HTTP {resp.status_code}): {detail}"
                     )
                 last_exc = RuntimeError(
                     f"Helper {action} returned HTTP {resp.status_code}: {detail}"
                 )
-        raise RuntimeError(f"Could not reach PHP helper on {self.domain}: {self._format_last_exc(last_exc)}")
+        detail = self._format_last_exc(last_exc)
+        error_type = PhpHelperRetryableError if isinstance(last_exc, httpx.TimeoutException) else RuntimeError
+        raise error_type(f"Could not reach PHP helper on {self.domain} for {action}: {detail}") from last_exc
 
     async def ping(self) -> dict:
         resp = await self._request("GET", "ping")
         return resp.json()
 
-    async def create_zip(self) -> dict:
-        resp = await self._request("POST", "zip_create")
+    async def zip_inventory(self) -> dict:
+        return (await self._request("GET", "zip_inventory")).json()
+
+    async def release_source_zip(self, archive: str = "") -> dict:
+        payload = {"archive": archive} if archive else None
+        return (await self._request("POST", "zip_release", json_body=payload)).json()
+
+    async def publish_zip_batches(self, batches: int | list[int]) -> None:
+        payload = {"batch_count": batches} if isinstance(batches, int) else {"batch_ids": batches}
+        await self._request("POST", "zip_publish", json_body=payload)
+
+    async def zip_checkpoint_status(self, archive: str = "") -> dict:
+        return (await self._request("POST", "zip_checkpoint_status", json_body={"archive": archive})).json()
+
+    async def discard_zip_batches(self, batch_ids: list[int]) -> None:
+        await self._request("POST", "zip_checkpoint_discard", json_body={"batch_ids": batch_ids})
+
+    async def release_zip_checkpoint(self) -> None:
+        await self._request("POST", "zip_checkpoint_release")
+
+    async def create_zip(self, paths: Optional[list[str]] = None) -> dict:
+        resp = await self._request("POST", "zip_create", json_body={"paths": paths} if paths is not None else None)
         payload = resp.json()
         if not payload.get("ok"):
             raise RuntimeError(payload.get("error") or "PHP zip_create failed.")
@@ -955,6 +1482,20 @@ class PhpHelperClient:
                     last_exc = exc
         raise RuntimeError(f"Could not download zip from PHP helper on {self.domain}: {self._format_last_exc(last_exc)}")
 
+    async def verify_zip(self, zip_name: str, *, expected_sha256: str, expected_size: int) -> None:
+        resp = await self._request(
+            "POST",
+            "zip_verify",
+            json_body={
+                "zip_name": zip_name,
+                "expected_sha256": expected_sha256,
+                "expected_size": expected_size,
+            },
+        )
+        payload = resp.json()
+        if not payload.get("ok"):
+            raise RuntimeError(payload.get("error") or "PHP zip_verify failed.")
+
     async def extract_zip(
         self,
         zip_name: str,
@@ -963,6 +1504,7 @@ class PhpHelperClient:
         limit: int = 0,
         expected_sha256: str = "",
         expected_size: int = 0,
+        batch: Optional[int] = None,
     ) -> dict:
         resp = await self._request(
             "POST",
@@ -973,7 +1515,9 @@ class PhpHelperClient:
                 "limit": limit,
                 "expected_sha256": expected_sha256,
                 "expected_size": expected_size,
+                **({"batch": batch} if batch is not None else {}),
             },
+            read_timeout=60.0 if batch is not None and self._stage_id else None,
         )
         payload = resp.json()
         if not payload.get("ok"):
@@ -1070,14 +1614,38 @@ class PhpHelperClient:
                                 req_kwargs["extensions"] = {"sni_hostname": self.domain}
                             try:
                                 resp = await client.post(url, **req_kwargs)
-                                if resp.status_code == 200 and resp.json().get("ok"):
+                                if resp.status_code != 200:
+                                    if resp.status_code == 500:
+                                        try:
+                                            error_payload = resp.json()
+                                        except ValueError:
+                                            error_payload = None
+                                        if isinstance(error_payload, dict) and error_payload.get("code") == "target_zip_write_failed":
+                                            raise TargetZipWriteError(
+                                                f"Could not write ZIP on {self.domain} at offset {offset}: "
+                                                f"{error_payload.get('error')}"
+                                            )
+                                    last_exc = RuntimeError(
+                                        f"Helper zip_upload_chunk returned HTTP {resp.status_code}: {resp.text[:200]}"
+                                    )
+                                    continue
+                                payload = resp.json()
+                                if (
+                                    payload.get("ok")
+                                    and payload.get("written") == len(chunk)
+                                    and payload.get("size") == offset + len(chunk)
+                                ):
                                     self._base_url = url
                                     self._base_headers = extra_hdrs
                                     uploaded_chunk = True
                                     break
                                 last_exc = RuntimeError(
-                                    f"Helper zip_upload_chunk returned HTTP {resp.status_code}: {resp.text[:200]}"
+                                    f"Incomplete zip upload at offset {offset}: expected {len(chunk)} bytes written "
+                                    f"and archive size {offset + len(chunk)}, got {payload.get('written')} written "
+                                    f"and size {payload.get('size')}"
                                 )
+                            except TargetZipWriteError:
+                                raise
                             except Exception as exc:
                                 last_exc = exc
                         if uploaded_chunk:

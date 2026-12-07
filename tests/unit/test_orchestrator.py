@@ -15,6 +15,7 @@ from hostingsync.core.models import (
 )
 from hostingsync.core.orchestrator import MigrationOrchestrator
 from hostingsync.core.state import StateStore
+from hostingsync.transport.php_helper import TargetZipWriteError
 
 
 class MockMigrationAdapter:
@@ -136,7 +137,8 @@ class MockFtpClient:
 
 
 @pytest.mark.asyncio
-async def test_orchestrator_auto_generate_end_to_end(tmp_path):
+@pytest.mark.parametrize("use_ftps", [False, True])
+async def test_orchestrator_auto_generate_end_to_end(tmp_path, monkeypatch, use_ftps):
     MockMigrationAdapter.calls = []
     MockFtpClient.files = {
         "wp-config.php": b"define('DB_NAME', 'wp_arp');\ndefine('DB_USER', 'wp_u1');\ndefine('DB_PASSWORD', 'RecoveredPw!');"
@@ -145,10 +147,17 @@ async def test_orchestrator_auto_generate_end_to_end(tmp_path):
     src_id = store.create_server("Plesk", ServerAuth(panel_type="plesk", host="s7.example.com", port=8443, username="webcare", password="pw"))
     dst_id = store.create_server("cPanel", ServerAuth(panel_type="cpanel", host="s75.example.com", port=2087, username="webcare", password="pw"))
 
+    def relay(src, dst, progress_cb, stop_event):
+        assert src.temporary and dst.temporary
+        assert src.use_tls and dst.use_tls
+        assert src.allow_plaintext_fallback is not use_ftps
+        assert dst.allow_plaintext_fallback is not use_ftps
+        return _fake_relay_with_wp(src, dst, progress_cb, stop_event)
+
     orch = MigrationOrchestrator(
         store=store,
         adapter_factory=MockMigrationAdapter,
-        relay_fn=_fake_relay_with_wp,
+        relay_fn=relay,
         php_helper_factory=MockPhpHelper,
         imap_sync_fn=_fake_imap_sync,
         imap_verify_fn=_fake_imap_verify,
@@ -161,7 +170,15 @@ async def test_orchestrator_auto_generate_end_to_end(tmp_path):
     assert job.plan.db_name_map["wp_arp"] == "arp_wp_arp"
     assert job.plan.db_user_map["wp_u1"] == "arp_wp_u1"
 
-    orch.start_job(job_id)
+    if use_ftps:
+        async def unexpected_zip_transfer(**kwargs):
+            pytest.fail("An FTPS retry should bypass ZIP transfer")
+
+        monkeypatch.setattr(orch, "_try_fast_zip_transfer", unexpected_zip_transfer)
+        store.update_step(job_id, "transfer_files", status="failed")
+        orch.retry_step(job_id, "transfer_files", use_ftps=True)
+    else:
+        orch.start_job(job_id)
     await orch._tasks[job_id]
 
     done_job = store.get_migration_job(job_id)
@@ -179,6 +196,8 @@ async def test_orchestrator_auto_generate_end_to_end(tmp_path):
     # Ensure recovered DB password never appears in logs
     logs = store.get_logs(job_id)
     assert all("RecoveredPw!" not in ln["message"] for ln in logs)
+    if use_ftps:
+        assert any(log["message"] == "Copying site files via FTPS" for log in logs)
 
     orch.mark_complete(job_id)
     assert store.get_migration_job(job_id).status == "completed"
@@ -731,15 +750,26 @@ async def test_orchestrator_extract_failure_does_not_fallback_while_ping_failure
 
 
 @pytest.mark.asyncio
-async def test_orchestrator_sliced_zip_pull_and_expected_size(tmp_path):
+@pytest.mark.parametrize(
+    "direct_zip_corrupt, quota_free, unpack_write_fails",
+    [(False, None, False), (True, None, False), (False, 10, False), (False, 1024, False), (False, None, True)],
+    ids=["direct", "corrupt-pull", "files-too-large", "zip-too-large", "unpack-write-failure"],
+)
+async def test_orchestrator_sliced_zip_pull_and_expected_size(tmp_path, direct_zip_corrupt, quota_free, unpack_write_fails):
     MockMigrationAdapter.calls = []
     pull_slices: list[tuple[int, int, str]] = []
     extract_seen: list[tuple[int, int, str]] = []
+    transfer_events: list[str] = []
     target_webroot: dict[str, str] = {}
+    prepared_helpers = []
+    relay_expected = quota_free == 1024 or unpack_write_fails
 
     class UapiTargetAdapter(MockMigrationAdapter):
+        async def get_account_free_bytes(self, account_id):
+            return quota_free
+
         async def create_temp_ftp(self, account_id, domain="", docroot=""):
-            if self.auth.panel_type == "cpanel":
+            if self.auth.panel_type == "cpanel" and not relay_expected:
                 raise AssertionError("create_temp_ftp should not be called on UAPI target")
             return await super().create_temp_ftp(account_id, domain=domain, docroot=docroot)
 
@@ -769,6 +799,10 @@ async def test_orchestrator_sliced_zip_pull_and_expected_size(tmp_path):
         async def ping(self):
             return {"ok": True, "has_zip": True}
 
+        async def prepare_destination(self):
+            prepared_helpers.append(self)
+            return {"free_bytes": 100 * 1024 * 1024, "removed_archives": 0}
+
         async def create_zip(self):
             return {
                 "files": 1,
@@ -789,8 +823,26 @@ async def test_orchestrator_sliced_zip_pull_and_expected_size(tmp_path):
             pull_slices.append((offset, expected_len, src_url))
             return {"ok": True, "written": expected_len, "bytes": offset + expected_len}
 
+        async def verify_zip(self, zip_name, *, expected_sha256, expected_size):
+            assert (expected_sha256, expected_size) == ("slicessha256", total_zip)
+            transfer_events.append("verify direct")
+            if direct_zip_corrupt:
+                raise RuntimeError("Zip archive SHA-256 mismatch")
+
+        async def download_zip(self, local_path, *, progress_cb, stop_event, expected_sha256, expected_size):
+            assert (expected_sha256, expected_size) == ("slicessha256", total_zip)
+            transfer_events.append("download relay")
+            local_path.write_bytes(b"verified archive")
+
+        async def upload_zip_chunked(self, zip_name, local_path, *, progress_cb, stop_event):
+            assert local_path.read_bytes() == b"verified archive"
+            transfer_events.append("upload relay")
+
         async def extract_zip(self, zip_name, *, start=0, limit=0, expected_sha256="", expected_size=0):
+            transfer_events.append("extract")
             extract_seen.append((start, expected_size, expected_sha256))
+            if unpack_write_fails:
+                raise TargetZipWriteError("Incomplete write while unpacking: wp-config.php")
             target_webroot["wp-config.php"] = "define('DB_NAME', 'wp_arp');\ndefine('DB_USER', 'wp_u1');\ndefine('DB_PASSWORD', 'RecoveredPw!');"
             return {
                 "files": 1,
@@ -802,6 +854,14 @@ async def test_orchestrator_sliced_zip_pull_and_expected_size(tmp_path):
                 "errors": [],
             }
 
+    def relay(src_ftp, dst_ftp, progress_cb, stop_event):
+        assert relay_expected
+        assert len(prepared_helpers) == 1 and prepared_helpers[0].cleaned
+        transfer_events.append("file relay")
+        result = _fake_relay_with_wp(src_ftp, dst_ftp, progress_cb, stop_event)
+        target_webroot.update(result["configs"])
+        return result
+
     store = StateStore(db_path=tmp_path / "orch_sliced.db")
     src_id = store.create_server("Plesk", ServerAuth(panel_type="plesk", host="s7.example.com", port=8443, username="webcare", password="pw"))
     dst_id = store.create_server("cPanel", ServerAuth(panel_type="cpanel", host="s75.example.com", port=2087, username="webcare", password="pw"))
@@ -810,6 +870,7 @@ async def test_orchestrator_sliced_zip_pull_and_expected_size(tmp_path):
         store=store,
         adapter_factory=lambda auth: UapiTargetAdapter(auth) if auth.panel_type == "cpanel" else MockMigrationAdapter(auth),
         php_helper_factory=SlicedHelper,
+        relay_fn=relay,
         imap_sync_fn=_fake_imap_sync,
         imap_verify_fn=_fake_imap_verify,
     )
@@ -817,10 +878,36 @@ async def test_orchestrator_sliced_zip_pull_and_expected_size(tmp_path):
     orch.start_job(job_id)
     await orch._tasks[job_id]
 
+    if quota_free == 10:
+        assert store.get_migration_job(job_id).status == "failed"
+        step = next(s for s in store.get_steps(job_id) if s.step_name == "transfer_files")
+        assert "Insufficient target disk space" in step.message
+        assert "need 100 bytes for the staged files, have 10 bytes available" in step.message
+        assert not pull_slices and not transfer_events and not extract_seen
+        assert not target_webroot
+        return
+
     assert store.get_migration_job(job_id).status == "ready_for_cutover"
+    messages = [log["message"] for log in store.get_logs(job_id)]
+    if relay_expected:
+        assert any("Switching to file-by-file FTP relay" in msg for msg in messages)
+    if quota_free == 1024:
+        assert not pull_slices and not extract_seen
+        assert transfer_events == ["file relay"]
+        return
+
     assert [(o, ln) for o, ln, _ in pull_slices] == [
         (0, 16 * 1024 * 1024),
         (16 * 1024 * 1024, 4 * 1024 * 1024),
     ]
     assert "offset=0&length=16777216" in pull_slices[0][2]
     assert extract_seen == [(0, total_zip, "slicessha256")]
+    if unpack_write_fails:
+        assert transfer_events == ["verify direct", "extract", "file relay"]
+    elif direct_zip_corrupt:
+        assert transfer_events == ["verify direct", "download relay", "upload relay", "extract"]
+        assert any("zip verification failed: Zip archive SHA-256 mismatch" in msg for msg in messages)
+        assert not any("Direct server-to-server zip transfer completed" in msg for msg in messages)
+    else:
+        assert transfer_events == ["verify direct", "extract"]
+        assert any("Direct server-to-server zip transfer completed" in msg for msg in messages)

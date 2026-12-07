@@ -1,5 +1,6 @@
 """SQLite state store with Fernet-encrypted credentials at rest."""
 import json
+import secrets
 import sqlite3
 from pathlib import Path
 from typing import Optional
@@ -136,6 +137,21 @@ class StateStore:
                     level      TEXT NOT NULL DEFAULT 'info',
                     message    TEXT NOT NULL,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+
+                CREATE TABLE IF NOT EXISTS migration_file_checkpoints (
+                    job_id INTEGER PRIMARY KEY REFERENCES migration_jobs(id) ON DELETE CASCADE,
+                    stage_id TEXT NOT NULL,
+                    published INTEGER NOT NULL DEFAULT 0,
+                    source_archive TEXT NOT NULL DEFAULT '',
+                    target_archive TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS migration_file_batches (
+                    job_id INTEGER NOT NULL REFERENCES migration_file_checkpoints(job_id) ON DELETE CASCADE,
+                    batch_id INTEGER NOT NULL,
+                    details_enc TEXT NOT NULL,
+                    PRIMARY KEY (job_id, batch_id)
                 );
                 """
             )
@@ -506,6 +522,59 @@ class StateStore:
             conn.execute("DELETE FROM migration_jobs WHERE id = ?", (job_id,))
             conn.commit()
 
+    def get_file_checkpoint(self, job_id: int, *, create: bool = False) -> Optional[dict]:
+        with self._connect() as conn:
+            if create:
+                conn.execute(
+                    "INSERT OR IGNORE INTO migration_file_checkpoints (job_id, stage_id) VALUES (?, ?)",
+                    (job_id, secrets.token_hex(16)),
+                )
+            checkpoint = conn.execute(
+                "SELECT * FROM migration_file_checkpoints WHERE job_id = ?", (job_id,)
+            ).fetchone()
+            if checkpoint is None:
+                return None
+            rows = conn.execute(
+                "SELECT batch_id, details_enc FROM migration_file_batches WHERE job_id = ? ORDER BY batch_id",
+                (job_id,),
+            ).fetchall()
+            return {
+                "stage_id": checkpoint["stage_id"],
+                "published": bool(checkpoint["published"]),
+                "source_archive": checkpoint["source_archive"],
+                "target_archive": checkpoint["target_archive"],
+                "batches": {r["batch_id"]: self._decrypt_json_dict(r["details_enc"]) for r in rows},
+            }
+
+    def save_file_checkpoint_archives(self, job_id: int, source_archive: str, target_archive: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE migration_file_checkpoints SET source_archive = ?, target_archive = ? WHERE job_id = ?",
+                (source_archive, target_archive, job_id),
+            )
+
+    def has_file_checkpoint_batches(self, job_id: int) -> bool:
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT 1 FROM migration_file_batches WHERE job_id = ? LIMIT 1", (job_id,)
+            ).fetchone() is not None
+
+    def save_file_batch(self, job_id: int, batch_id: int, details: dict) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """INSERT INTO migration_file_batches (job_id, batch_id, details_enc) VALUES (?, ?, ?)
+                   ON CONFLICT (job_id, batch_id) DO UPDATE SET details_enc = excluded.details_enc""",
+                (job_id, batch_id, self._encrypt_json_dict(details)),
+            )
+
+    def delete_file_batch(self, job_id: int, batch_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM migration_file_batches WHERE job_id = ? AND batch_id = ?", (job_id, batch_id))
+
+    def mark_file_checkpoint_published(self, job_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute("UPDATE migration_file_checkpoints SET published = 1 WHERE job_id = ?", (job_id,))
+
     def get_steps(self, job_id: int) -> list[MigrationStepRecord]:
         with self._connect() as conn:
             rows = conn.execute(
@@ -572,6 +641,8 @@ class StateStore:
                 f"UPDATE migration_steps SET {', '.join(sets)} WHERE job_id = ? AND step_name = ?",
                 tuple(vals),
             )
+            if step_name == "transfer_files" and status == "done":
+                conn.execute("DELETE FROM migration_file_checkpoints WHERE job_id = ?", (job_id,))
             conn.commit()
 
     def append_log(self, job_id: int, message: str, step_name: str = "", level: str = "info") -> None:

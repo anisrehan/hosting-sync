@@ -24,6 +24,8 @@ class PanelAdapter(Protocol):
 
     async def get_server_ip(self) -> str: ...
 
+    async def get_account_free_bytes(self, account_id: str) -> Optional[int]: ...
+
     async def create_account(
         self,
         username: str,

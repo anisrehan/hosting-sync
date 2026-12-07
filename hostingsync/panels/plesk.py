@@ -1061,6 +1061,19 @@ class PleskAdapter:
                     "</filter></create></mail>",
                 )
 
+    async def get_account_free_bytes(self, account_id: str) -> Optional[int]:
+        async with self._client() as client:
+            _, _, result = await self._find_webspace(client, account_id)
+        used = (result.findtext("data/gen_info/real_size") or "").strip()
+        quota = next(
+            ((prop.findtext("value") or "").strip()
+             for prop in result.findall("data/hosting/vrt_hst/property") if prop.findtext("name") == "ftp_quota"),
+            "",
+        )
+        if used.isdecimal() and quota.isdecimal() and int(quota) > 0:
+            return max(0, int(quota) - int(used))
+        return None
+
     async def create_temp_ftp(
         self, account_id: str, domain: str = "", docroot: str = ""
     ) -> FtpCredentials:

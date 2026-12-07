@@ -57,15 +57,21 @@
         <strong>{{ loop.index }}. {{ s.step_name | replace("_", " ") | title }}</strong>
         <span class="badge badge-{{ s.status }}" data-step-badge>{{ s.status }}</span>
         <div class="subtitle" data-step-msg>{{ s.message or "Pending" }}</div>
+        {% if s.step_name == "transfer_files" and has_file_checkpoint and s.status in ("failed", "stopped", "skipped") %}
+        <div class="subtitle">Retry will resume from the verified ZIP batches.</div>
+        {% endif %}
       </div>
       <div class="actions-row">
         <div class="progress-track" aria-hidden="true">
           <div class="progress-fill" style="width: {{ s.progress_pct }}%;"></div>
         </div>
-        {% if s.status in ("failed", "stopped", "done", "waiting_input") %}
+        {% if s.status in ("failed", "stopped", "done", "waiting_input", "skipped") %}
         <form method="post" action="/migrations/{{ job.id }}/retry/{{ s.step_name }}">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <button type="submit" class="btn btn-sm">Retry</button>
+          {% if s.step_name == "transfer_files" and s.status in ("failed", "stopped") and not has_file_checkpoint %}
+          <button type="submit" class="btn btn-sm" name="use_ftps" value="true">Retry via FTPS</button>
+          {% endif %}
         </form>
         {% endif %}
         {% if s.status in ("pending", "failed", "waiting_input") %}

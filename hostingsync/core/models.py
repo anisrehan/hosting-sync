@@ -128,6 +128,7 @@ class FtpCredentials(BaseModel):
     root_path: str = ""
     use_tls: bool = True
     temporary: bool = False
+    allow_plaintext_fallback: bool = True
 
 
 class MigrationPlan(BaseModel):

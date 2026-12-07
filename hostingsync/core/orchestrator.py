@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import inspect
 from pathlib import Path
 import secrets
+import shutil
 import tempfile
 import threading
 from typing import Any, Callable, Optional
@@ -22,7 +23,12 @@ from hostingsync.mail.imap_engine import sync_account as default_imap_sync
 from hostingsync.panels.base import PanelAdapter, get_adapter
 from hostingsync.transport.config_scan import extract_db_credentials, rewrite_config_db_credentials
 from hostingsync.transport.ftp_relay import FtpClient, relay_files as default_relay_files
-from hostingsync.transport.php_helper import PhpHelperClient
+from hostingsync.transport.php_helper import (
+    PhpHelperClient,
+    PhpHelperRetryableError,
+    SourceZipWriteError,
+    TargetZipWriteError,
+)
 from hostingsync.verify.checker import (
     verify_databases,
     verify_file_manifests,
@@ -31,7 +37,12 @@ from hostingsync.verify.checker import (
 
 
 class _FastZipUnavailable(RuntimeError):
-    """Raised before zip transfer begins when PHP zip helpers cannot be used."""
+    """The migration can safely switch from the ZIP workflow to the FTP relay."""
+
+
+_ZIP_PULL_SLICE_BYTES = 16 * 1024 * 1024
+_ZIP_BATCH_MAX_ENTRIES = 2000
+_ZIP_EXTRACT_WINDOW = 64
 
 
 def _format_exc(exc: Exception, secrets_list: list[Optional[str]]) -> str:
@@ -223,8 +234,20 @@ class MigrationOrchestrator:
         if ev:
             ev.set()
 
-    def retry_step(self, job_id: int, step_name: str) -> None:
-        self.store.update_step(job_id, step_name, status="pending", progress_pct=0, message="Queued for retry")
+    def retry_step(self, job_id: int, step_name: str, *, use_ftps: bool = False) -> None:
+        if self.is_running(job_id):
+            return
+        if use_ftps:
+            if step_name != "transfer_files":
+                return
+            step = next((s for s in self.store.get_steps(job_id) if s.step_name == step_name), None)
+            if step is None or step.status not in ("failed", "stopped", "pending"):
+                return
+        self.store.update_step(
+            job_id, step_name, status="pending", progress_pct=0,
+            message="Queued for retry via FTPS" if use_ftps else "Queued for retry",
+            details={"use_ftps": use_ftps} if step_name == "transfer_files" else None,
+        )
         self.start_job(job_id)
 
     def skip_step(self, job_id: int, step_name: str) -> None:
@@ -232,6 +255,8 @@ class MigrationOrchestrator:
         self._emit(job_id, "step", {"step": step_name, "status": "skipped", "progress_pct": 100, "message": "Skipped by user"})
 
     def run_delta_sync(self, job_id: int) -> None:
+        if self.is_running(job_id):
+            return
         for sname in ("transfer_files", "transfer_databases", "sync_mail", "verify"):
             self.store.update_step(job_id, sname, status="pending", progress_pct=0, message="Queued for delta sync")
         self.start_job(job_id)
@@ -318,30 +343,39 @@ class MigrationOrchestrator:
                     raise InterruptedError("Stopped")
                 self._set_step(job_id, "transfer_files", status="running", progress_pct=5, message="Preparing file transfer...", mark_started=True)
                 src_docroot = detail.domains[0].docroot if detail.domains else ""
+                use_ftps = bool(st.details.get("use_ftps"))
+                if use_ftps and self.store.has_file_checkpoint_batches(job_id):
+                    raise RuntimeError("Use the regular Retry button to resume the saved ZIP batches.")
                 ftp_holder: dict[str, Any] = {"src": None, "dst": None}
                 try:
                     relay_res = None
                     try:
-                        relay_res = await self._try_fast_zip_transfer(
-                            job_id=job_id,
-                            src_adapter=src_adapter,
-                            dst_adapter=dst_adapter,
-                            src_account_id=src_account_id,
-                            dst_account_id=dst_account_id,
-                            src_docroot=src_docroot,
-                            ftp_holder=ftp_holder,
-                            src_domain=detail.summary.primary_domain,
-                            dst_domain=job.target_domain,
-                            src_ip_hint=detail.summary.ip or "",
-                            stop_ev=stop_ev,
-                            all_secrets=all_secrets,
-                        )
+                        if not use_ftps:
+                            relay_res = await self._try_fast_zip_transfer(
+                                job_id=job_id,
+                                src_adapter=src_adapter,
+                                dst_adapter=dst_adapter,
+                                src_account_id=src_account_id,
+                                dst_account_id=dst_account_id,
+                                src_docroot=src_docroot,
+                                ftp_holder=ftp_holder,
+                                src_domain=detail.summary.primary_domain,
+                                dst_domain=job.target_domain,
+                                src_ip_hint=detail.summary.ip or "",
+                                stop_ev=stop_ev,
+                                all_secrets=all_secrets,
+                            )
                     except InterruptedError:
                         raise
-                    except _FastZipUnavailable as zip_exc:
+                    except (_FastZipUnavailable, TargetZipWriteError) as zip_exc:
+                        if self.store.has_file_checkpoint_batches(job_id):
+                            raise RuntimeError(
+                                f"Cannot resume the saved ZIP batches right now. {zip_exc}"
+                            ) from zip_exc
                         self._log(
                             job_id,
-                            f"Fast PHP zip transfer unavailable ({_format_exc(zip_exc, all_secrets)}); falling back to streaming FTP relay.",
+                            f"Fast PHP zip transfer unavailable ({_format_exc(zip_exc, all_secrets)}). "
+                            "Switching to file-by-file FTP relay without a destination ZIP.",
                             "transfer_files",
                             level="warning",
                             secrets_list=all_secrets,
@@ -349,6 +383,8 @@ class MigrationOrchestrator:
                         relay_res = None
 
                     if relay_res is None:
+                        if stop_ev.is_set():
+                            raise InterruptedError("Stopped")
                         if ftp_holder["src"] is None:
                             self._set_step(job_id, "transfer_files", progress_pct=6, message="Creating source FTP relay...")
                             ftp_holder["src"] = await src_adapter.create_temp_ftp(
@@ -366,9 +402,19 @@ class MigrationOrchestrator:
                             pct = max(15, min(99, 15 + int((done_cnt / tot_cnt) * 84))) if tot_cnt > 0 else 10
                             self._set_step(job_id, "transfer_files", progress_pct=pct, message=msg)
 
-                        relay_res = await asyncio.to_thread(
-                            self._relay_fn, ftp_holder["src"], ftp_holder["dst"], _ftp_prog, stop_ev
-                        )
+                        src_ftp, dst_ftp = ftp_holder["src"], ftp_holder["dst"]
+                        if use_ftps:
+                            tls_only = {"use_tls": True, "allow_plaintext_fallback": False}
+                            src_ftp = src_ftp.model_copy(update=tls_only)
+                            dst_ftp = dst_ftp.model_copy(update=tls_only)
+                            self._log(job_id, "Copying site files via FTPS", "transfer_files")
+                        relay_options = {}
+                        if self._relay_fn is default_relay_files:
+                            relay_options["available_bytes"] = await self._destination_free_bytes(
+                                dst_adapter, dst_account_id, dst_helper=None, job_id=job_id, all_secrets=all_secrets,
+                                ftp_creds=dst_ftp, domain=job.target_domain,
+                            )
+                        relay_res = await asyncio.to_thread(self._relay_fn, src_ftp, dst_ftp, _ftp_prog, stop_ev, **relay_options)
                 finally:
                     if ftp_holder["src"] and ftp_holder["src"].temporary:
                         await src_adapter.delete_temp_ftp(
@@ -753,6 +799,44 @@ class MigrationOrchestrator:
             except Exception:
                 pass
 
+    async def _destination_free_bytes(
+        self, adapter, account_id: str, dst_helper, job_id: int, all_secrets, *, ftp_creds=None, domain: str = ""
+    ) -> int:
+        temporary_helper = dst_helper is None
+        if temporary_helper:
+            dst_helper = self._php_helper_factory(ftp_creds, domain, server_ip=await adapter.get_server_ip())
+        free = None
+        if hasattr(dst_helper, "prepare_destination"):
+            try:
+                if temporary_helper:
+                    await self._deploy_helper(adapter, account_id, dst_helper)
+                result = await dst_helper.prepare_destination()
+                free = result.get("free_bytes")
+                if result.get("removed_archives"):
+                    self._log(job_id, f"Removed {result['removed_archives']} expired transfer artifact(s) on target", "transfer_files")
+            except Exception as exc:
+                if not temporary_helper:
+                    raise
+                self._log(job_id, f"Could not check target filesystem space: {_format_exc(exc, all_secrets)}",
+                          "transfer_files", level="warning", secrets_list=all_secrets)
+            finally:
+                if temporary_helper:
+                    await self._cleanup_helper(adapter, account_id, dst_helper)
+        quota_free = await self._zip_account_free_bytes(adapter, account_id, job_id, all_secrets)
+        available = [amount for amount in (free, quota_free) if amount is not None]
+        if not available:
+            raise RuntimeError("Could not determine available destination disk space or account quota.")
+        return int(min(available))
+
+    async def _zip_account_free_bytes(self, adapter, account_id: str, job_id: int, all_secrets) -> Optional[int]:
+        if hasattr(adapter, "get_account_free_bytes"):
+            try:
+                return await adapter.get_account_free_bytes(account_id)
+            except Exception as exc:
+                self._log(job_id, f"Could not read account quota: {_format_exc(exc, all_secrets)}",
+                          "transfer_files", level="warning", secrets_list=all_secrets)
+        return None
+
     async def _try_fast_zip_transfer(
         self,
         *,
@@ -790,6 +874,13 @@ class MigrationOrchestrator:
             all_secrets.append(ftp_holder["dst"].password)
             dst_helper = self._php_helper_factory(ftp_holder["dst"], dst_domain, server_ip=dst_ip)
 
+        checkpoint = None
+        if (hasattr(src_helper, "zip_inventory") and hasattr(src_helper, "use_zip_checkpoint")
+                and hasattr(dst_helper, "use_zip_checkpoint")):
+            checkpoint = self.store.get_file_checkpoint(job_id, create=True)
+            src_helper.use_zip_checkpoint(checkpoint["stage_id"])
+            dst_helper.use_zip_checkpoint(checkpoint["stage_id"])
+
         src_deployed = False
         dst_deployed = False
         try:
@@ -809,199 +900,35 @@ class MigrationOrchestrator:
             except Exception as exc:
                 raise _FastZipUnavailable(_format_exc(exc, all_secrets)) from exc
 
+            if hasattr(src_helper, "zip_inventory") and hasattr(dst_helper, "publish_zip_batches"):
+                return await self._transfer_zip_batches(
+                    job_id, src_helper, dst_helper, src_adapter, dst_adapter, src_account_id, dst_account_id,
+                    dst_domain, ftp_holder, stop_ev, all_secrets, checkpoint=checkpoint,
+                )
+
             self._set_step(job_id, "transfer_files", progress_pct=20, message="Creating zip archive on source server...")
             zip_info = await src_helper.create_zip()
-            remote_zip_name = f"_hs_{secrets.token_hex(8)}.zip"
-            pulled = False
-
             zip_size = int(zip_info.get("zip_size") or 0)
-            zip_sha256 = str(zip_info.get("zip_sha256") or "")
-
-            if hasattr(dst_helper, "pull_zip") and hasattr(src_helper, "get_download_targets"):
-                self._set_step(
-                    job_id,
-                    "transfer_files",
-                    progress_pct=45,
-                    message=f"Transferring zip directly server-to-server ({zip_size} bytes, {zip_info['files']} files)...",
-                )
-                pull_supports_slices = "offset" in inspect.signature(dst_helper.pull_zip).parameters
-                if pull_supports_slices and zip_size > 0:
-                    pull_chunk = 16 * 1024 * 1024
-                    for pull_url, pull_tok, pull_host in src_helper.get_download_targets():
-                        offset = 0
-                        failed_target = False
-                        while offset < zip_size:
-                            if stop_ev.is_set():
-                                raise InterruptedError("Stopped")
-                            slice_len = min(pull_chunk, zip_size - offset)
-                            sep = "&" if "?" in pull_url else "?"
-                            slice_url = f"{pull_url}{sep}offset={offset}&length={slice_len}"
-                            slice_ok = False
-                            for _attempt in range(3):
-                                try:
-                                    await dst_helper.pull_zip(
-                                        slice_url,
-                                        pull_tok,
-                                        remote_zip_name,
-                                        host_header=pull_host,
-                                        offset=offset,
-                                        expected_len=slice_len,
-                                    )
-                                    slice_ok = True
-                                    break
-                                except InterruptedError:
-                                    raise
-                                except Exception:
-                                    pass
-                            if not slice_ok:
-                                failed_target = True
-                                break
-                            offset += slice_len
-                            pct = 45 + int((offset / zip_size) * 38)
-                            self._set_step(
-                                job_id,
-                                "transfer_files",
-                                progress_pct=min(83, pct),
-                                message=f"Pulling zip server-to-server: {offset // (1024 * 1024)} / {max(1, zip_size // (1024 * 1024))} MB...",
-                            )
-                        if not failed_target and offset >= zip_size:
-                            pulled = True
-                            self._log(
-                                job_id,
-                                f"Direct server-to-server zip transfer completed ({zip_size} bytes)",
-                                "transfer_files",
-                                secrets_list=all_secrets,
-                            )
-                            break
-                else:
-                    for pull_url, pull_tok, pull_host in src_helper.get_download_targets():
-                        try:
-                            await dst_helper.pull_zip(pull_url, pull_tok, remote_zip_name, host_header=pull_host)
-                            pulled = True
-                            self._log(
-                                job_id,
-                                "Direct server-to-server zip transfer completed",
-                                "transfer_files",
-                                secrets_list=all_secrets,
-                            )
-                            break
-                        except InterruptedError:
-                            raise
-                        except Exception:
-                            pass
-
-            if not pulled:
-                self._set_step(
-                    job_id,
-                    "transfer_files",
-                    progress_pct=45,
-                    message=f"Downloading zip archive ({zip_size} bytes, {zip_info['files']} files)...",
-                )
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    local_zip = Path(tmpdir) / "bundle.zip"
-                    dl_params = inspect.signature(src_helper.download_zip).parameters
-                    if "expected_size" in dl_params and zip_size > 0:
-                        def _dl_prog(done_b: int, tot_b: int) -> None:
-                            pct = 45 + int((done_b / tot_b) * 19) if tot_b > 0 else 55
-                            self._set_step(
-                                job_id,
-                                "transfer_files",
-                                progress_pct=min(64, pct),
-                                message=f"Downloading zip: {done_b // (1024 * 1024)} / {max(1, tot_b // (1024 * 1024))} MB...",
-                            )
-
-                        await src_helper.download_zip(
-                            local_zip,
-                            progress_cb=_dl_prog,
-                            stop_event=stop_ev,
-                            expected_size=zip_size,
-                            expected_sha256=zip_sha256,
-                        )
-                    else:
-                        await src_helper.download_zip(local_zip, stop_event=stop_ev)
-
-                    if hasattr(dst_helper, "upload_zip_chunked"):
-                        self._set_step(
-                            job_id,
-                            "transfer_files",
-                            progress_pct=65,
-                            message="Uploading zip archive to target via HTTPS chunks...",
-                        )
-
-                        def _up_prog(sent: int, total: int) -> None:
-                            pct = 65 + int((sent / total) * 19) if total > 0 else 80
-                            self._set_step(
-                                job_id,
-                                "transfer_files",
-                                progress_pct=min(84, pct),
-                                message=f"Uploading zip via HTTPS ({sent}/{total} bytes)...",
-                            )
-
-                        await dst_helper.upload_zip_chunked(
-                            remote_zip_name, local_zip, progress_cb=_up_prog, stop_event=stop_ev
-                        )
-                    else:
-                        self._set_step(job_id, "transfer_files", progress_pct=65, message="Uploading zip archive to target via FTP...")
-                        if ftp_holder["dst"] is None:
-                            ftp_holder["dst"] = await dst_adapter.create_temp_ftp(
-                                dst_account_id, domain=dst_domain, docroot=""
-                            )
-                            all_secrets.append(ftp_holder["dst"].password)
-
-                        def _upload_zip() -> None:
-                            with self._ftp_client_factory(ftp_holder["dst"]) as ftp:
-                                ftp.upload_file(remote_zip_name, local_zip)
-
-                        await asyncio.to_thread(_upload_zip)
-
-            self._set_step(job_id, "transfer_files", progress_pct=85, message="Extracting archive on target server...")
-            extract_params = inspect.signature(dst_helper.extract_zip).parameters
-            if "start" in extract_params:
-                dst_manifest: dict = {}
-                extract_errors: list[str] = []
-                start_idx = 0
-                batch_limit = 1000
-                has_exp_size = "expected_size" in extract_params
-                while True:
-                    if stop_ev.is_set():
-                        raise InterruptedError("Stopped")
-                    ext_kwargs: dict[str, Any] = {
-                        "start": start_idx,
-                        "limit": batch_limit,
-                        "expected_sha256": zip_sha256 if start_idx == 0 else "",
-                    }
-                    if has_exp_size:
-                        ext_kwargs["expected_size"] = zip_size if start_idx == 0 else 0
-                    batch = await dst_helper.extract_zip(remote_zip_name, **ext_kwargs)
-                    dst_manifest.update(batch.get("manifest") or {})
-                    if batch.get("errors"):
-                        extract_errors.extend(str(e) for e in batch["errors"])
-                    next_idx = int(batch.get("next_index") or 0)
-                    total_entries = int(batch.get("total") or 0)
-                    if total_entries > 0:
-                        pct = 85 + int((next_idx / total_entries) * 14)
-                        self._set_step(
-                            job_id,
-                            "transfer_files",
-                            progress_pct=min(99, pct),
-                            message=f"Extracting archive: {next_idx}/{total_entries} entries...",
-                        )
-                    if batch.get("done", True):
-                        break
-                    if next_idx <= start_idx:
-                        raise RuntimeError("Zip batch extraction did not advance.")
-                    start_idx = next_idx
-                if extract_errors:
-                    self._log(
-                        job_id,
-                        f"Skipped {len(extract_errors)} unwritable file(s) during extraction: {', '.join(extract_errors[:10])}",
-                        "transfer_files",
-                        level="warning",
-                        secrets_list=all_secrets,
+            if hasattr(dst_helper, "prepare_destination"):
+                self._set_step(job_id, "transfer_files", progress_pct=35, message="Checking target disk space...")
+                free = await self._destination_free_bytes(dst_adapter, dst_account_id, dst_helper, job_id, all_secrets)
+                unpacked_size = int(zip_info.get("bytes") or 0)
+                if free < unpacked_size:
+                    raise RuntimeError(
+                        f"Insufficient target disk space: need {unpacked_size:,} bytes for the staged files, "
+                        f"have {free:,} bytes available."
                     )
-            else:
-                ext_info = await dst_helper.extract_zip(remote_zip_name)
-                dst_manifest = ext_info.get("manifest", {})
+                required = zip_size + max(unpacked_size, min(zip_size, _ZIP_PULL_SLICE_BYTES))
+                if free < required:
+                    raise _FastZipUnavailable(
+                        f"Insufficient target disk space: need {required:,} bytes for the ZIP "
+                        f"and unpacking, have {free:,} bytes available."
+                    )
+
+            dst_manifest = await self._transfer_zip_archive(
+                job_id, src_helper, dst_helper, dst_adapter, dst_account_id, dst_domain,
+                ftp_holder, zip_info, stop_ev, all_secrets,
+            )
 
             self._log(
                 job_id,
@@ -1021,3 +948,438 @@ class MigrationOrchestrator:
                 await self._cleanup_helper(src_adapter, src_account_id, src_helper, docroot=src_docroot)
             if dst_deployed:
                 await self._cleanup_helper(dst_adapter, dst_account_id, dst_helper, docroot="")
+
+    async def _transfer_zip_batches(
+        self,
+        job_id: int,
+        src_helper,
+        dst_helper,
+        src_adapter: PanelAdapter,
+        dst_adapter: PanelAdapter,
+        src_account_id: str,
+        dst_account_id: str,
+        dst_domain: str,
+        ftp_holder: dict[str, Any],
+        stop_ev: threading.Event,
+        all_secrets: list[Optional[str]],
+        *,
+        checkpoint: Optional[dict] = None,
+    ) -> dict:
+        saved_batches = checkpoint["batches"] if checkpoint else {}
+        if checkpoint:
+            if checkpoint["published"]:
+                return await self._finish_zip_checkpoint(job_id, dst_helper, saved_batches, all_secrets)
+            target_state = await dst_helper.zip_checkpoint_status(checkpoint["target_archive"])
+            if target_state["published"]:
+                return await self._finish_zip_checkpoint(job_id, dst_helper, saved_batches, all_secrets)
+            if checkpoint["source_archive"]:
+                await src_helper.release_source_zip(checkpoint["source_archive"])
+            self.store.save_file_checkpoint_archives(job_id, src_helper.source_zip_name, dst_helper.target_zip_name)
+
+        self._set_step(job_id, "transfer_files", progress_pct=20, message="Listing files on the source server...")
+        source_space = await src_helper.zip_inventory()
+        inventory = source_space["entries"]
+        fingerprints = source_space.get("fingerprints", {})
+        batches: dict[int, dict] = {}
+        if checkpoint:
+            receipts = {int(batch): receipt for batch, receipt in target_state["batches"].items()}
+            for batch_id, saved in saved_batches.items():
+                if receipts.get(batch_id) != saved["sha256"]:
+                    continue
+                if all(inventory.get(path) == size and fingerprints.get(path) == fingerprint
+                       for path, (size, fingerprint) in saved["entries"].items()):
+                    batches[batch_id] = saved
+
+            discard = sorted(receipts.keys() - batches.keys())
+            if discard:
+                await dst_helper.discard_zip_batches(discard)
+            for batch_id in saved_batches.keys() - batches.keys():
+                self.store.delete_file_batch(job_id, batch_id)
+
+        completed_paths = {path for batch in batches.values() for path in batch["entries"]}
+        if batches:
+            self._log(
+                job_id,
+                f"Resuming file transfer with {len(batches):,} verified ZIP batches already staged "
+                f"({len(completed_paths):,} entries).",
+                "transfer_files", secrets_list=all_secrets,
+            )
+        entries = sorted(
+            ((path, size) for path, size in inventory.items() if path not in completed_paths),
+            key=lambda entry: (-entry[1], entry[0]),
+        )
+        total_bytes = sum(max(size, 0) for _, size in entries)
+        # Allow for compression overhead, ZIP headers, and each path in the archive index.
+        entry_costs = [
+            max(size, 0) + max(size, 0) // 100 + 256 + 2 * len(path.encode("utf-8"))
+            for path, size in entries
+        ]
+        src_quota = None
+        if source_space["zip_on_docroot_device"]:
+            src_quota = await self._zip_account_free_bytes(src_adapter, src_account_id, job_id, all_secrets)
+        staged_bytes = 0
+        batch_id = max(batches, default=-1) + 1
+        cursor = 0
+        target_ceiling = None
+        archive_budget = None
+        while cursor < len(entries):
+            if stop_ev.is_set():
+                raise InterruptedError("Stopped")
+            target_free = await self._destination_free_bytes(dst_adapter, dst_account_id, dst_helper, job_id, all_secrets)
+            if target_ceiling is not None:
+                target_free = min(target_free, target_ceiling)
+            remaining_bytes = total_bytes - staged_bytes
+            if target_free < remaining_bytes:
+                raise RuntimeError(
+                    f"Insufficient target disk space: need {remaining_bytes:,} bytes for the remaining files, "
+                    f"have {target_free:,} bytes available."
+                )
+            source_limits = [amount for amount in (source_space["zip_free_bytes"], src_quota) if amount is not None]
+            source_free = int(min(source_limits)) if source_limits else None
+            if source_free is None:
+                raise RuntimeError("Could not determine available space for a temporary ZIP on the source server.")
+
+            # Estimate the ZIP and staged files using their raw sizes. Check the actual
+            # compressed size before sending, since a single large file may compress well.
+            planning_limit = min(source_free, archive_budget) if archive_budget is not None else source_free
+            count = 0
+            estimated_zip = 0
+            unpacked = 0
+            batch_end = min(cursor + _ZIP_BATCH_MAX_ENTRIES, len(entries))
+            for index in range(cursor, batch_end):
+                size = max(entries[index][1], 0)
+                next_estimate = estimated_zip + entry_costs[index]
+                if count and (next_estimate > planning_limit or next_estimate + unpacked + size > target_free):
+                    break
+                count += 1
+                estimated_zip = next_estimate
+                unpacked += size
+
+            reduced = False
+            while True:
+                if stop_ev.is_set():
+                    raise InterruptedError("Stopped")
+                selected = entries[cursor:cursor + count]
+                expected = {path: {"size": size} for path, size in selected if size >= 0}
+                batch_bytes = sum(file["size"] for file in expected.values())
+                start_pct = 25 + 72 * (len(completed_paths) + cursor) // len(inventory)
+                end_pct = 25 + 72 * (len(completed_paths) + cursor + count) // len(inventory)
+                self._set_step(
+                    job_id, "transfer_files", progress_pct=start_pct,
+                    message=f"Compressing ZIP batch {batch_id + 1} ({count:,} entries)...",
+                )
+                try:
+                    zip_info = await src_helper.create_zip([path for path, _ in selected])
+                    if zip_info["manifest"] != expected:
+                        raise RuntimeError("Source files changed after the inventory. Retry the file transfer.")
+                    zip_size = zip_info["zip_size"]
+                    if not zip_size or not zip_info["zip_sha256"]:
+                        raise RuntimeError("Source helper returned an incomplete ZIP archive.")
+                    if zip_size > source_free or zip_size + batch_bytes > target_free:
+                        raise TargetZipWriteError(
+                            f"ZIP batch needs {zip_size:,} source bytes and {zip_size + batch_bytes:,} target bytes. "
+                            f"Available space is {source_free:,} source bytes and {target_free:,} target bytes."
+                        )
+                    record = {
+                        "entries": {path: [size, fingerprints.get(path)] for path, size in selected},
+                        "configs": zip_info["configs"],
+                        "zip_size": zip_size,
+                        "sha256": zip_info["zip_sha256"],
+                    }
+                    # Save the intent before uploading. A completed target receipt can
+                    # then recover a batch even if the response never reached the app.
+                    if checkpoint:
+                        self.store.save_file_batch(job_id, batch_id, record)
+                    staged = await self._transfer_zip_archive(
+                        job_id, src_helper, dst_helper, dst_adapter, dst_account_id, dst_domain,
+                        ftp_holder, zip_info, stop_ev, all_secrets, stage_batch=batch_id,
+                        pull_slice_bytes=min(_ZIP_PULL_SLICE_BYTES, target_free - zip_size) or 1,
+                        progress_range=(start_pct, end_pct),
+                    )
+                    if staged != expected:
+                        if checkpoint:
+                            await dst_helper.discard_zip_batches([batch_id])
+                            self.store.delete_file_batch(job_id, batch_id)
+                        raise RuntimeError(f"Staged ZIP batch {batch_id + 1} does not match the source inventory.")
+                except (SourceZipWriteError, TargetZipWriteError) as exc:
+                    if count == 1:
+                        raise RuntimeError(f"Cannot stage {selected[0][0]} in a one-entry ZIP. {exc}") from exc
+                    source_space = await src_helper.release_source_zip()
+                    count //= 2
+                    reduced = True
+                    self._log(
+                        job_id, f"Retrying ZIP batch {batch_id + 1} with {count:,} entries. {_format_exc(exc, all_secrets)}",
+                        "transfer_files", level="warning", secrets_list=all_secrets,
+                    )
+                    continue
+                source_space = await src_helper.release_source_zip()
+                break
+
+            if reduced:
+                archive_budget = sum(entry_costs[cursor:cursor + count])
+            batches[batch_id] = record
+            staged_bytes += batch_bytes
+            target_ceiling = target_free - batch_bytes
+            batch_id += 1
+            cursor += count
+
+        if stop_ev.is_set():
+            raise InterruptedError("Stopped")
+        if batches:
+            self._set_step(job_id, "transfer_files", progress_pct=98, message="Publishing staged files on target...")
+            await dst_helper.publish_zip_batches(sorted(batches) if checkpoint else len(batches))
+        if checkpoint:
+            return await self._finish_zip_checkpoint(job_id, dst_helper, batches, all_secrets)
+        return self._zip_batch_result(job_id, batches, all_secrets)
+
+    async def _finish_zip_checkpoint(self, job_id, dst_helper, batches, all_secrets) -> dict:
+        self.store.mark_file_checkpoint_published(job_id)
+        try:
+            await dst_helper.release_zip_checkpoint()
+        except Exception as exc:
+            self._log(
+                job_id, f"Could not release published ZIP staging. {_format_exc(exc, all_secrets)}",
+                "transfer_files", level="warning", secrets_list=all_secrets,
+            )
+        return self._zip_batch_result(job_id, batches, all_secrets)
+
+    def _zip_batch_result(self, job_id, batches, all_secrets) -> dict:
+        manifest = {}
+        configs = {}
+        compressed_bytes = 0
+        for batch in batches.values():
+            manifest.update({path: {"size": size} for path, (size, _) in batch["entries"].items() if size >= 0})
+            configs.update(batch["configs"])
+            compressed_bytes += batch["zip_size"]
+        self._log(
+            job_id, f"Transferred {len(manifest):,} files in {len(batches):,} ZIP batches ({compressed_bytes:,} bytes compressed)",
+            "transfer_files", secrets_list=all_secrets,
+        )
+        return {
+            "files_copied": len(manifest),
+            "bytes_copied": sum(file["size"] for file in manifest.values()),
+            "manifest": manifest,
+            "dst_manifest": manifest,
+            "configs": configs,
+        }
+
+    async def _transfer_zip_archive(
+        self,
+        job_id,
+        src_helper,
+        dst_helper,
+        dst_adapter,
+        dst_account_id,
+        dst_domain,
+        ftp_holder,
+        zip_info,
+        stop_ev,
+        all_secrets,
+        *,
+        stage_batch: Optional[int] = None,
+        pull_slice_bytes: int = _ZIP_PULL_SLICE_BYTES,
+        progress_range: tuple[int, int] = (45, 99),
+    ) -> dict:
+        remote_zip_name = getattr(dst_helper, "target_zip_name", None) or f"_hs_{secrets.token_hex(8)}.zip"
+        zip_size = int(zip_info.get("zip_size") or 0)
+        zip_sha256 = str(zip_info.get("zip_sha256") or "")
+        pulled = False
+        last_progress = progress_range[0]
+
+        def progress(pct: int, message: str) -> None:
+            nonlocal last_progress
+            low, high = progress_range
+            mapped = low + (high - low) * (pct - 45) // 54
+            if stage_batch is not None:
+                mapped = max(mapped, last_progress)
+                message = f"ZIP batch {stage_batch + 1}. {message}"
+            last_progress = mapped
+            self._set_step(job_id, "transfer_files", progress_pct=mapped, message=message)
+
+        if hasattr(dst_helper, "pull_zip") and hasattr(src_helper, "get_download_targets"):
+            progress(45, f"Transferring zip directly server-to-server ({zip_size} bytes, {zip_info['files']} files)...")
+            pull_supports_slices = "offset" in inspect.signature(dst_helper.pull_zip).parameters
+            for pull_url, pull_tok, pull_host in src_helper.get_download_targets():
+                if stop_ev.is_set():
+                    raise InterruptedError("Stopped")
+                if pull_supports_slices and zip_size > 0:
+                    pull_chunk = pull_slice_bytes
+                    offset = 0
+                    while offset < zip_size:
+                        if stop_ev.is_set():
+                            raise InterruptedError("Stopped")
+                        slice_len = min(pull_chunk, zip_size - offset)
+                        sep = "&" if "?" in pull_url else "?"
+                        slice_url = f"{pull_url}{sep}offset={offset}&length={slice_len}"
+                        slice_ok = False
+                        for _attempt in range(3):
+                            try:
+                                await dst_helper.pull_zip(
+                                    slice_url,
+                                    pull_tok,
+                                    remote_zip_name,
+                                    host_header=pull_host,
+                                    offset=offset,
+                                    expected_len=slice_len,
+                                )
+                                slice_ok = True
+                                break
+                            except InterruptedError:
+                                raise
+                            except Exception:
+                                pass
+                        if not slice_ok:
+                            break
+                        offset += slice_len
+                        pct = 45 + int((offset / zip_size) * 38)
+                        progress(min(83, pct), f"Pulling zip server-to-server: {offset // (1024 * 1024)} / {max(1, zip_size // (1024 * 1024))} MB...")
+                    if offset < zip_size:
+                        continue
+                else:
+                    try:
+                        await dst_helper.pull_zip(pull_url, pull_tok, remote_zip_name, host_header=pull_host)
+                    except InterruptedError:
+                        raise
+                    except Exception:
+                        continue
+
+                if stop_ev.is_set():
+                    raise InterruptedError("Stopped")
+                if hasattr(dst_helper, "verify_zip"):
+                    try:
+                        await dst_helper.verify_zip(
+                            remote_zip_name, expected_sha256=zip_sha256, expected_size=zip_size
+                        )
+                    except InterruptedError:
+                        raise
+                    except Exception as exc:
+                        self._log(
+                            job_id,
+                            f"Direct server-to-server zip verification failed: {_format_exc(exc, all_secrets)}",
+                            "transfer_files",
+                            level="warning",
+                            secrets_list=all_secrets,
+                        )
+                        continue
+                pulled = True
+                self._log(
+                    job_id,
+                    f"Direct server-to-server zip transfer completed ({zip_size} bytes)",
+                    "transfer_files",
+                    secrets_list=all_secrets,
+                )
+                break
+
+        if not pulled:
+            progress(45, f"Downloading zip archive ({zip_size} bytes, {zip_info['files']} files)...")
+            with tempfile.TemporaryDirectory() as tmpdir:
+                local_free = shutil.disk_usage(tmpdir).free
+                if local_free < zip_size:
+                    raise RuntimeError(
+                        f"Insufficient space for the local ZIP relay: need {zip_size:,} bytes, "
+                        f"have {local_free:,} bytes available."
+                    )
+                local_zip = Path(tmpdir) / "bundle.zip"
+                dl_params = inspect.signature(src_helper.download_zip).parameters
+                if "expected_size" in dl_params and zip_size > 0:
+                    def _dl_prog(done_b: int, tot_b: int) -> None:
+                        pct = 45 + int((done_b / tot_b) * 19) if tot_b > 0 else 55
+                        progress(min(64, pct), f"Downloading zip: {done_b // (1024 * 1024)} / {max(1, tot_b // (1024 * 1024))} MB...")
+
+                    await src_helper.download_zip(
+                        local_zip,
+                        progress_cb=_dl_prog,
+                        stop_event=stop_ev,
+                        expected_size=zip_size,
+                        expected_sha256=zip_sha256,
+                    )
+                else:
+                    await src_helper.download_zip(local_zip, stop_event=stop_ev)
+
+                if hasattr(dst_helper, "upload_zip_chunked"):
+                    progress(65, "Uploading zip archive to target via HTTPS chunks...")
+
+                    def _up_prog(sent: int, total: int) -> None:
+                        pct = 65 + int((sent / total) * 19) if total > 0 else 80
+                        progress(min(84, pct), f"Uploading zip via HTTPS ({sent}/{total} bytes)...")
+
+                    await dst_helper.upload_zip_chunked(
+                        remote_zip_name, local_zip, progress_cb=_up_prog, stop_event=stop_ev
+                    )
+                else:
+                    progress(65, "Uploading zip archive to target via FTP...")
+                    if ftp_holder["dst"] is None:
+                        ftp_holder["dst"] = await dst_adapter.create_temp_ftp(
+                            dst_account_id, domain=dst_domain, docroot=""
+                        )
+                        all_secrets.append(ftp_holder["dst"].password)
+
+                    def _upload_zip() -> None:
+                        with self._ftp_client_factory(ftp_holder["dst"]) as ftp:
+                            ftp.upload_file(remote_zip_name, local_zip)
+
+                    await asyncio.to_thread(_upload_zip)
+
+        progress(85, "Extracting archive on target server...")
+        extract_params = inspect.signature(dst_helper.extract_zip).parameters
+        if "start" in extract_params:
+            dst_manifest: dict = {}
+            extract_errors: list[str] = []
+            start_idx = 0
+            batch_limit = _ZIP_EXTRACT_WINDOW if stage_batch is not None else 1000
+            extract_retries = 0
+            has_exp_size = "expected_size" in extract_params
+            while True:
+                if stop_ev.is_set():
+                    raise InterruptedError("Stopped")
+                ext_kwargs: dict[str, Any] = {
+                    "start": start_idx,
+                    "limit": batch_limit,
+                    "expected_sha256": zip_sha256 if start_idx == 0 or stage_batch is not None else "",
+                }
+                if has_exp_size:
+                    ext_kwargs["expected_size"] = zip_size if start_idx == 0 else 0
+                if stage_batch is not None:
+                    ext_kwargs["batch"] = stage_batch
+                try:
+                    batch = await dst_helper.extract_zip(remote_zip_name, **ext_kwargs)
+                except PhpHelperRetryableError as exc:
+                    if stage_batch is None or extract_retries >= 4:
+                        raise
+                    batch_limit = max(1, batch_limit // 2)
+                    self._log(
+                        job_id,
+                        f"Retrying extraction of ZIP batch {stage_batch + 1} at entry {start_idx + 1:,} "
+                        f"with up to {batch_limit:,} entries per request. {_format_exc(exc, all_secrets)}",
+                        "transfer_files", level="warning", secrets_list=all_secrets,
+                    )
+                    await asyncio.to_thread(stop_ev.wait, 2 ** extract_retries)
+                    extract_retries += 1
+                    continue
+                extract_retries = 0
+                dst_manifest.update(batch.get("manifest") or {})
+                if batch.get("errors"):
+                    extract_errors.extend(str(e) for e in batch["errors"])
+                next_idx = int(batch.get("next_index") or 0)
+                total_entries = int(batch.get("total") or 0)
+                if total_entries > 0:
+                    pct = 85 + int((next_idx / total_entries) * 14)
+                    progress(min(99, pct), f"Extracting archive: {next_idx}/{total_entries} entries...")
+                if batch.get("done", True):
+                    break
+                if next_idx <= start_idx:
+                    raise RuntimeError("Zip batch extraction did not advance.")
+                start_idx = next_idx
+            if extract_errors:
+                self._log(
+                    job_id,
+                    f"Skipped {len(extract_errors)} unwritable file(s) during extraction: {', '.join(extract_errors[:10])}",
+                    "transfer_files",
+                    level="warning",
+                    secrets_list=all_secrets,
+                )
+        else:
+            ext_info = await dst_helper.extract_zip(remote_zip_name)
+            dst_manifest = ext_info.get("manifest", {})
+
+        return dst_manifest

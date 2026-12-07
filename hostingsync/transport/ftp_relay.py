@@ -4,6 +4,7 @@ import hashlib
 import io
 from pathlib import Path
 import posixpath
+import secrets
 import ssl
 import threading
 from typing import Callable, Optional
@@ -96,6 +97,7 @@ class FtpClient:
 
     def connect(self) -> None:
         if self.creds.use_tls:
+            ftp = None
             try:
                 ctx = ssl.create_default_context()
                 ctx.check_hostname = False
@@ -109,7 +111,9 @@ class FtpClient:
                 self._chdir_root(self._ftp)
                 return
             except Exception:
-                if self._ftp is not None:
+                if ftp is not None and self._ftp is None:
+                    ftp.close()
+                if self._ftp is not None or not self.creds.allow_plaintext_fallback:
                     raise
         ftp_plain = ftplib.FTP(timeout=self.timeout)
         ftp_plain.connect(self.creds.host, int(self.creds.port or 21))
@@ -217,7 +221,9 @@ class FtpClient:
         _walk(base_dir, "")
         return results
 
-    def ensure_dir(self, remote_dir: str, created_cache: Optional[set[str]] = None) -> None:
+    def ensure_dir(
+        self, remote_dir: str, created_cache: Optional[set[str]] = None, created_dirs: Optional[list[str]] = None
+    ) -> None:
         if not remote_dir or remote_dir in (".", "/"):
             return
         parts = [p for p in remote_dir.strip("/").split("/") if p]
@@ -228,6 +234,8 @@ class FtpClient:
                 continue
             try:
                 self.ftp.mkd(cur)
+                if created_dirs is not None:
+                    created_dirs.append(cur)
             except Exception:
                 pass
             if created_cache is not None:
@@ -267,41 +275,103 @@ def relay_files(
     dst_creds: FtpCredentials,
     progress_cb: Optional[ProgressCallback] = None,
     stop_event: Optional[threading.Event] = None,
+    *,
+    available_bytes: Optional[int] = None,
 ) -> dict:
     """Stream all files from src FTP to dst FTP, building a SHA-256 manifest and capturing DB configs."""
     manifest: dict[str, dict] = {}
     configs: dict[str, str] = {}
     bytes_copied = 0
     files_copied = 0
-    dir_cache: set[str] = set()
 
     if progress_cb:
         progress_cb(0, 0, "Connecting to source FTP...")
 
     with FtpClient(src_creds) as src_ftp:
-        files = src_ftp.walk_files(".", progress_cb=progress_cb, stop_event=stop_event)
+        files = [
+            (path, size)
+            for path, size in src_ftp.walk_files(".", progress_cb=progress_cb, stop_event=stop_event)
+            if path.split("/", 1)[0] not in {".ftpquota", ".well-known", "cgi-bin", "plesk-stat"}
+            and not path.startswith("_hs_")
+        ]
         total = len(files)
+        required_bytes = sum(size for _, size in files)
+        if available_bytes is not None and required_bytes > available_bytes:
+            raise RuntimeError(
+                f"Insufficient target disk space: need {required_bytes:,} bytes "
+                f"for the staged files, have {available_bytes:,} bytes available."
+            )
         if progress_cb:
             progress_cb(0, total, f"Found {total} file(s); connecting to target FTP...")
 
         with FtpClient(dst_creds) as dst_ftp:
-            for idx, (rel_path, _reported_size) in enumerate(files, start=1):
-                if stop_event and stop_event.is_set():
-                    raise InterruptedError("File transfer stopped by user.")
+            stage = f"_hs_{secrets.token_hex(16)}.unpack"
+            dst_ftp.ftp.mkd(stage)
+            staged: list[tuple[str, str]] = []
+            backups: dict[str, str] = {}
+            published: list[str] = []
+            created_dirs: list[str] = []
+            try:
+                try:
+                    dst_ftp.ftp.voidcmd(f"SITE CHMOD 700 {stage}")
+                except ftplib.error_perm:
+                    pass
+                for idx, (rel_path, _reported_size) in enumerate(files, start=1):
+                    if stop_event and stop_event.is_set():
+                        raise InterruptedError("File transfer stopped by user.")
+                    data = src_ftp.download_bytes(rel_path)
+                    if available_bytes is not None and bytes_copied + len(data) > available_bytes:
+                        raise RuntimeError("Insufficient target disk space for the staged files.")
+                    temporary = f"{stage}/file.{idx}"
+                    staged.append((rel_path, temporary))
+                    dst_ftp.upload_bytes(temporary, data, created_cache={stage})
+                    manifest[rel_path] = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                    bytes_copied += len(data)
+                    files_copied += 1
+                    if is_known_config_path(rel_path) and len(data) <= _MAX_CONFIG_BYTES:
+                        configs[rel_path] = data.decode("utf-8", errors="replace")
+                    if progress_cb:
+                        progress_cb(idx, total, f"Staged {rel_path} ({idx}/{total})")
 
-                data = src_ftp.download_bytes(rel_path)
-                sha256 = hashlib.sha256(data).hexdigest()
-                dst_ftp.upload_bytes(rel_path, data, created_cache=dir_cache)
-
-                manifest[rel_path] = {"size": len(data), "sha256": sha256}
-                bytes_copied += len(data)
-                files_copied += 1
-
-                if is_known_config_path(rel_path) and len(data) <= _MAX_CONFIG_BYTES:
-                    configs[rel_path] = data.decode("utf-8", errors="replace")
-
-                if progress_cb:
-                    progress_cb(idx, total, f"Copied {rel_path} ({idx}/{total})")
+                dir_cache: set[str] = set()
+                entries_by_dir: dict[str, dict[str, bool]] = {}
+                for idx, (rel_path, temporary) in enumerate(staged, start=1):
+                    if stop_event and stop_event.is_set():
+                        raise InterruptedError("File transfer stopped by user.")
+                    parent, filename = posixpath.split(rel_path)
+                    dst_ftp.ensure_dir(parent, created_cache=dir_cache, created_dirs=created_dirs)
+                    if parent not in entries_by_dir:
+                        entries_by_dir[parent] = {name: is_dir for name, is_dir, _ in dst_ftp._list_dir(parent or ".")}
+                    entries = entries_by_dir[parent]
+                    if filename in entries:
+                        if entries[filename]:
+                            raise RuntimeError(f"Target directory conflicts with file: {rel_path}")
+                        backup = f"{stage}/backup.{idx}"
+                        dst_ftp.ftp.rename(rel_path, backup)
+                        backups[rel_path] = backup
+                    dst_ftp.ftp.rename(temporary, rel_path)
+                    published.append(rel_path)
+            except Exception as exc:
+                # A failed transfer can leave the original FTP control connection out of sync.
+                try:
+                    dst_ftp.close()
+                    with FtpClient(dst_creds) as cleanup:
+                        for path in reversed(published):
+                            cleanup.ftp.delete(path)
+                        for path, backup in backups.items():
+                            cleanup.ftp.rename(backup, path)
+                        for _, temporary in staged:
+                            cleanup.delete_file(temporary)
+                        cleanup.ftp.rmd(stage)
+                        for path in reversed(created_dirs):
+                            cleanup.ftp.rmd(path)
+                except Exception as cleanup_error:
+                    raise RuntimeError(f"{exc}. FTPS cleanup failed for {stage}: {cleanup_error}") from exc
+                raise
+            else:
+                for backup in backups.values():
+                    dst_ftp.ftp.delete(backup)
+                dst_ftp.ftp.rmd(stage)
 
     return {
         "manifest": manifest,

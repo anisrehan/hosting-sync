@@ -692,12 +692,14 @@ def create_app(
         return RedirectResponse(f"/migrations/{job_id}", status_code=status.HTTP_303_SEE_OTHER)
 
     @app.post("/migrations/{job_id}/retry/{step_name}")
-    async def migration_retry_step(request: Request, job_id: int, step_name: str, csrf_token: str = Form("")):
+    async def migration_retry_step(
+        request: Request, job_id: int, step_name: str, csrf_token: str = Form(""), use_ftps: bool = Form(False)
+    ):
         session = _session_user(request)
         if not session:
             return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
         _require_csrf(request, session, csrf_token)
-        orch.retry_step(job_id, step_name)
+        orch.retry_step(job_id, step_name, use_ftps=use_ftps)
         return RedirectResponse(f"/migrations/{job_id}", status_code=status.HTTP_303_SEE_OTHER)
 
     @app.post("/migrations/{job_id}/skip/{step_name}")
@@ -759,6 +761,7 @@ def create_app(
                 "active_nav": "migrations",
                 "job": job,
                 "steps": steps,
+                "has_file_checkpoint": store.has_file_checkpoint_batches(job_id),
                 "logs": logs,
                 "src_srv": src_srv,
                 "dst_srv": dst_srv,
