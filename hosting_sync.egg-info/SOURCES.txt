@@ -1,0 +1,10 @@
+LICENSE
+README.md
+pyproject.toml
+hosting_sync.egg-info/PKG-INFO
+hosting_sync.egg-info/SOURCES.txt
+hosting_sync.egg-info/dependency_links.txt
+hosting_sync.egg-info/entry_points.txt
+hosting_sync.egg-info/requires.txt
+hosting_sync.egg-info/top_level.txt
+hostingsync/__init__.py

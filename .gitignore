@@ -1,35 +1,5 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.egg-info/
-dist/
-build/
-.eggs/
-
-# Virtual environments
-.venv/
-venv/
-env/
-
-# Testing & linting
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.coverage
-htmlcov/
-
-# Local secrets & runtime state
+*.log
+core.*
+node_modules/
+vendor/
 .env
-.env.*
-*.db
-*.sqlite
-*.sqlite3
-*.key
-*.pem
-
-# IDE / OS
-.vscode/
-.idea/
-.DS_Store
-*.code-workspace

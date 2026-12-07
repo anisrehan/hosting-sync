@@ -1,0 +1,2 @@
+[console_scripts]
+hosting-sync = hostingsync.cli:main
