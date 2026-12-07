@@ -1,3 +1,5 @@
+from xml.etree import ElementTree as ET
+
 import httpx
 import pytest
 
@@ -117,7 +119,14 @@ def _make_plesk_transport(role: str = "admin", with_xml: bool = False):
                 return httpx.Response(200, text='<packet><database><add-db-user><result><status>ok</status><id>202</id></result></add-db-user></database></packet>')
             if "<mail><create>" in body or "<mail><update>" in body:
                 return httpx.Response(200, text='<packet><mail><create><result><status>ok</status></result></mail></packet>')
-            if "<ftp-user><add>" in body or "<ftp-user><del>" in body:
+            if "<ftp-user><add>" in body:
+                add = ET.fromstring(body).find("./ftp-user/add")
+                assert add is not None and [element.tag for element in add] == [
+                    "name", "password", "home", "webspace-id",
+                ]
+                assert add.findtext("home") == ""
+                return httpx.Response(200, text='<packet><ftp-user><add><result><status>ok</status></result></add></ftp-user></packet>')
+            if "<ftp-user><del>" in body:
                 return httpx.Response(200, text='<packet><ftp-user><add><result><status>ok</status></result></add></ftp-user></packet>')
             if "<dns>" in body:
                 return httpx.Response(

@@ -165,7 +165,7 @@ function hs_is_skipped_entry($rel) {
     $parts = explode('/', $clean, 2);
     $first = $parts[0];
     if (strpos($first, '_hs_') === 0) return true;
-    return in_array($first, ['.ftpquota', '.well-known', 'cgi-bin', 'plesk-stat'], true);
+    return in_array($first, ['.cagefs', '.ftpquota', '.well-known', 'cgi-bin', 'plesk-stat'], true);
 }
 
 function hs_is_known_config($rel) {
@@ -205,7 +205,7 @@ function hs_source_entries($base, $paths) {
     $dir = new RecursiveDirectoryIterator($base, FilesystemIterator::SKIP_DOTS);
     $filtered = new RecursiveCallbackFilterIterator($dir, function ($item) use ($base) {
         $rel = substr($item->getPathname(), strlen($base) + 1);
-        return !$item->isLink() && !hs_is_skipped_entry($rel);
+        return !hs_is_skipped_entry($rel) && !$item->isLink();
     });
     foreach (new RecursiveIteratorIterator($filtered, RecursiveIteratorIterator::SELF_FIRST) as $item) {
         yield substr($item->getPathname(), strlen($base) + 1) => $item;

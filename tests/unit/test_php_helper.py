@@ -235,8 +235,10 @@ async def test_real_php_zip_create_and_batched_stream_extract(tmp_path, monkeypa
 
     src_dir = tmp_path / "src_docroot"
     dst_dir = tmp_path / "dst_docroot"
+    src_temp = tmp_path / "src_temp"
     src_dir.mkdir()
     dst_dir.mkdir()
+    src_temp.mkdir()
 
     # Source site files + panel-managed entries
     (src_dir / ".htaccess").write_text("RewriteEngine On\n")
@@ -249,6 +251,11 @@ async def test_real_php_zip_create_and_batched_stream_extract(tmp_path, monkeypa
     (src_dir / ".ftpquota").write_text("999")
     (src_dir / "cgi-bin").mkdir()
     (src_dir / "cgi-bin" / "x.cgi").write_text("#!/bin/sh\n")
+    cagefs = src_dir / ".cagefs" / "opt" / "alt" / "php44" / "link"
+    cagefs.mkdir(parents=True)
+    outside_config = tmp_path / "outside.conf"
+    outside_config.write_text("Host configuration")
+    (cagefs / "conf").symlink_to(outside_config)
 
     # Pre-existing read-only .htaccess and panel .well-known on target
     (dst_dir / ".htaccess").write_text("# default read-only htaccess")
@@ -264,7 +271,10 @@ async def test_real_php_zip_create_and_batched_stream_extract(tmp_path, monkeypa
     src_port = _free_port()
     dst_port = _free_port()
     src_proc = subprocess.Popen(
-        [php_bin, "-S", f"127.0.0.1:{src_port}", "-t", str(src_dir)],
+        [
+            php_bin, "-d", f"open_basedir={src_dir}{os.pathsep}{src_temp}",
+            "-d", f"sys_temp_dir={src_temp}", "-S", f"127.0.0.1:{src_port}", "-t", str(src_dir),
+        ],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -301,7 +311,7 @@ async def test_real_php_zip_create_and_batched_stream_extract(tmp_path, monkeypa
         assert "wp-content/uploads/a.txt" in created["manifest"]
         # Panel-managed entries were excluded from archive
         assert all(
-            not k.startswith((".well-known", "cgi-bin", ".ftpquota"))
+            not k.startswith((".cagefs", ".well-known", "cgi-bin", ".ftpquota"))
             for k in created["manifest"]
         )
 
@@ -411,6 +421,7 @@ async def test_real_php_zip_create_and_batched_stream_extract(tmp_path, monkeypa
         inventory = await src_helper.zip_inventory()
         assert inventory["entries"]["empty-dir"] == -1
         assert ".well-known" not in inventory["entries"]
+        assert all(not path.startswith(".cagefs") for path in inventory["entries"])
         site_size = sum(max(size, 0) for size in inventory["entries"].values())
 
         class QuotaAdapter:

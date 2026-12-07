@@ -14,6 +14,7 @@ from hostingsync.transport.config_scan import is_known_config_path
 
 ProgressCallback = Callable[[int, int, str], None]
 _MAX_CONFIG_BYTES = 1024 * 1024
+_SKIPPED_ROOT_ENTRIES = {".cagefs", ".ftpquota", ".well-known", "cgi-bin", "plesk-stat"}
 
 
 class _ReusedFTP_TLS(ftplib.FTP_TLS):
@@ -96,31 +97,49 @@ class FtpClient:
                     raise
 
     def connect(self) -> None:
+        endpoint = f"{self.creds.host}:{self.creds.port or 21}"
         if self.creds.use_tls:
-            ftp = None
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            ftp = _ReusedFTP_TLS(context=ctx, timeout=self.timeout)
+            phase = "connecting"
             try:
-                ctx = ssl.create_default_context()
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
-                ftp = _ReusedFTP_TLS(context=ctx, timeout=self.timeout)
                 ftp.connect(self.creds.host, int(self.creds.port or 21))
+                phase = "negotiating TLS"
+                ftp.auth()
+                phase = "logging in"
                 ftp.login(self.creds.username, self.creds.password)
+                phase = "protecting the data channel"
                 ftp.prot_p()
                 ftp.set_pasv(True)
+                phase = "opening the document root"
+                self._chdir_root(ftp)
                 self._ftp = ftp
-                self._chdir_root(self._ftp)
                 return
-            except Exception:
-                if ftp is not None and self._ftp is None:
-                    ftp.close()
-                if self._ftp is not None or not self.creds.allow_plaintext_fallback:
-                    raise
+            except ftplib.all_errors as exc:
+                ftp.close()
+                # Older servers may explicitly reject AUTH TLS as unsupported. Once
+                # TLS negotiates, retrying a login or data failure in plain FTP
+                # can expose credentials and obscure the original error.
+                tls_unsupported = (
+                    phase == "negotiating TLS"
+                    and isinstance(exc, ftplib.error_perm)
+                    and str(exc)[:3] in {"500", "502", "504"}
+                )
+                if not (tls_unsupported and self.creds.allow_plaintext_fallback):
+                    detail = str(exc).strip() or type(exc).__name__
+                    raise RuntimeError(f"FTPS failed on {endpoint} while {phase}: {detail}") from exc
         ftp_plain = ftplib.FTP(timeout=self.timeout)
-        ftp_plain.connect(self.creds.host, int(self.creds.port or 21))
-        ftp_plain.login(self.creds.username, self.creds.password)
-        ftp_plain.set_pasv(True)
-        self._ftp = ftp_plain
-        self._chdir_root(self._ftp)
+        try:
+            ftp_plain.connect(self.creds.host, int(self.creds.port or 21))
+            ftp_plain.login(self.creds.username, self.creds.password)
+            ftp_plain.set_pasv(True)
+            self._chdir_root(ftp_plain)
+            self._ftp = ftp_plain
+        except ftplib.all_errors:
+            ftp_plain.close()
+            raise
 
     def close(self) -> None:
         if self._ftp is not None:
@@ -200,6 +219,8 @@ class FtpClient:
                 raise InterruptedError("File transfer stopped by user.")
             dirs_scanned += 1
             for name, is_dir, size in self._list_dir(cur_dir):
+                if not rel_prefix and (name in _SKIPPED_ROOT_ENTRIES or name.startswith("_hs_")):
+                    continue
                 child_remote = posixpath.join(cur_dir, name) if cur_dir != "." else name
                 child_rel = posixpath.join(rel_prefix, name) if rel_prefix else name
                 if is_dir:
@@ -288,12 +309,7 @@ def relay_files(
         progress_cb(0, 0, "Connecting to source FTP...")
 
     with FtpClient(src_creds) as src_ftp:
-        files = [
-            (path, size)
-            for path, size in src_ftp.walk_files(".", progress_cb=progress_cb, stop_event=stop_event)
-            if path.split("/", 1)[0] not in {".ftpquota", ".well-known", "cgi-bin", "plesk-stat"}
-            and not path.startswith("_hs_")
-        ]
+        files = src_ftp.walk_files(".", progress_cb=progress_cb, stop_event=stop_event)
         total = len(files)
         required_bytes = sum(size for _, size in files)
         if available_bytes is not None and required_bytes > available_bytes:

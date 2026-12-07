@@ -1094,10 +1094,10 @@ class PleskAdapter:
                 await self._xml_call_checked(
                     client,
                     "<ftp-user><add>"
-                    f"<webspace-id>{xml_escape(ws_id)}</webspace-id>"
                     f"<name>{xml_escape(ftp_user)}</name>"
                     f"<password>{xml_escape(ftp_pwd)}</password>"
-                    "<home>/</home>"
+                    "<home/>"
+                    f"<webspace-id>{xml_escape(ws_id)}</webspace-id>"
                     "</add></ftp-user>",
                 )
                 return FtpCredentials(
