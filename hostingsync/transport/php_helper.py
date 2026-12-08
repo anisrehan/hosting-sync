@@ -26,6 +26,14 @@ class PhpHelperRetryableError(RuntimeError):
     """A helper request timed out or the previous request is still running."""
 
 
+class PhpHelperBusyError(PhpHelperRetryableError):
+    """The archive lock is held by another helper request."""
+
+
+class DatabaseAuthenticationError(RuntimeError):
+    """MySQL rejected the helper's database credentials."""
+
+
 _PHP_HELPER_TEMPLATE = r'''<?php
 define('HS_TOKEN', '__TOKEN__');
 define('HS_EXPIRES', __EXPIRES__);
@@ -102,7 +110,7 @@ if (HS_STAGE_ID !== '' && (in_array($action, [
     // A request from an exited app process may still be unpacking on the host.
     $lock_path = __DIR__ . '/_hs_zip_staging.lock';
     $stage_lock = is_link($lock_path) ? false : @fopen($lock_path, 'c');
-    $lock_mode = in_array($action, ['zip_extract', 'cleanup'], true) ? LOCK_EX | LOCK_NB : LOCK_EX;
+    $lock_mode = in_array($action, ['zip_create', 'zip_extract', 'cleanup'], true) ? LOCK_EX | LOCK_NB : LOCK_EX;
     if (!$stage_lock || !@flock($stage_lock, $lock_mode, $would_block)) {
         $busy = !empty($would_block);
         http_response_code($busy ? 409 : 500);
@@ -1044,11 +1052,20 @@ function hs_db_connect() {
     $user = isset($_POST['user']) ? $_POST['user'] : '';
     $pass = isset($_POST['pass']) ? $_POST['pass'] : '';
     $db   = isset($_POST['db'])   ? $_POST['db']   : '';
+    if (!class_exists('mysqli')) {
+        http_response_code(500);
+        header('Content-Type: application/json');
+        echo json_encode(['ok' => false, 'error' => 'PHP mysqli extension is unavailable']);
+        exit;
+    }
+    mysqli_report(MYSQLI_REPORT_OFF);
     $mysqli = @new mysqli($host, $user, $pass, $db);
     if ($mysqli->connect_errno) {
         http_response_code(500);
         header('Content-Type: application/json');
-        echo json_encode(['ok' => false, 'error' => $mysqli->connect_error]);
+        $response = ['ok' => false, 'error' => $mysqli->connect_error];
+        if (in_array($mysqli->connect_errno, [1044, 1045], true)) $response['code'] = 'db_auth_failed';
+        echo json_encode($response);
         exit;
     }
     $mysqli->set_charset('utf8mb4');
@@ -1287,7 +1304,7 @@ class PhpHelperClient:
                 detail = resp.text[:200]
                 error_type = (
                     PhpHelperRetryableError
-                    if action == "zip_extract" and resp.status_code in (408, 429, 502, 503, 504)
+                    if action in ("zip_create", "zip_extract") and resp.status_code in (408, 429, 502, 503, 504)
                     else RuntimeError
                 )
                 try:
@@ -1299,7 +1316,9 @@ class PhpHelperClient:
                         elif j.get("code") == "source_zip_write_failed":
                             error_type = SourceZipWriteError
                         elif j.get("code") == "archive_busy":
-                            error_type = PhpHelperRetryableError
+                            error_type = PhpHelperBusyError
+                        elif j.get("code") == "db_auth_failed":
+                            error_type = DatabaseAuthenticationError
                 except Exception:
                     pass
                 if error_type is not RuntimeError or self._base_url:
@@ -1661,11 +1680,20 @@ class PhpHelperClient:
                         break
         return sent
 
-    async def dump_db(self, db: str, user: str, password: str, host: str = "localhost") -> bytes:
-        resp = await self._request(
-            "POST", "dump",
+    async def _database_request(
+        self, action: str, db: str, user: str, password: str, host: str, *, files: Optional[dict] = None,
+    ) -> httpx.Response:
+        # Find the authenticated helper before posting credentials or running an import.
+        if not self._base_url:
+            await self.ping()
+        return await self._request(
+            "POST", action,
             data={"db": db, "user": user, "pass": password, "host": host},
+            files=files,
         )
+
+    async def dump_db(self, db: str, user: str, password: str, host: str = "localhost") -> bytes:
+        resp = await self._database_request("dump", db, user, password, host)
         raw = resp.content
         if not raw.startswith(b"\x1f\x8b"):
             return gzip.compress(raw)
@@ -1674,18 +1702,14 @@ class PhpHelperClient:
     async def import_db(
         self, db: str, user: str, password: str, gz_sql: bytes, host: str = "localhost"
     ) -> dict:
-        resp = await self._request(
-            "POST", "import",
-            data={"db": db, "user": user, "pass": password, "host": host},
+        resp = await self._database_request(
+            "import", db, user, password, host,
             files={"sql": ("dump.sql.gz", gz_sql, "application/gzip")},
         )
         return resp.json()
 
     async def verify_db(self, db: str, user: str, password: str, host: str = "localhost") -> dict:
-        resp = await self._request(
-            "POST", "verify_db",
-            data={"db": db, "user": user, "pass": password, "host": host},
-        )
+        resp = await self._database_request("verify_db", db, user, password, host)
         return resp.json().get("tables", {})
 
     async def verify_files(self, paths: list[str]) -> dict:

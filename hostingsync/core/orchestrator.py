@@ -24,7 +24,9 @@ from hostingsync.panels.base import PanelAdapter, get_adapter
 from hostingsync.transport.config_scan import extract_db_credentials, rewrite_config_db_credentials
 from hostingsync.transport.ftp_relay import FtpClient, relay_files as default_relay_files
 from hostingsync.transport.php_helper import (
+    DatabaseAuthenticationError,
     PhpHelperClient,
+    PhpHelperBusyError,
     PhpHelperRetryableError,
     SourceZipWriteError,
     TargetZipWriteError,
@@ -42,6 +44,7 @@ class _FastZipUnavailable(RuntimeError):
 
 _ZIP_PULL_SLICE_BYTES = 16 * 1024 * 1024
 _ZIP_BATCH_MAX_ENTRIES = 2000
+_ZIP_CREATE_BATCH_BYTES = 64 * 1024 * 1024
 _ZIP_EXTRACT_WINDOW = 64
 
 
@@ -282,6 +285,7 @@ class MigrationOrchestrator:
         detail = plan.source_detail
         creds = dict(job.credentials_map)
         creds.setdefault("db_passwords", {})
+        target_db_passwords = creds.setdefault("target_db_passwords", {})
         creds.setdefault("mailboxes", {})
         creds.pop("waiting_for", None)
         generated = dict(job.generated_credentials)
@@ -426,10 +430,11 @@ class MigrationOrchestrator:
                         )
 
                 configs: dict[str, str] = relay_res.get("configs") or {}
-                for cfg_path, cfg_text in configs.items():
-                    for entry in extract_db_credentials(cfg_path, cfg_text):
-                        if entry.get("user") and entry.get("password"):
-                            creds["db_passwords"][entry["user"]] = entry["password"]
+                known_users = {(db.name, user.username) for db in detail.databases for user in db.users}
+                for cfg_path in sorted(configs, key=lambda path: (path.count("/"), path)):
+                    for entry in extract_db_credentials(cfg_path, configs[cfg_path]):
+                        if (entry["db"], entry["user"]) in known_users and entry["password"]:
+                            creds["db_passwords"].setdefault(entry["user"], entry["password"])
                             all_secrets.append(entry["password"])
                 self.store.save_migration_credentials(job_id, creds)
 
@@ -489,18 +494,19 @@ class MigrationOrchestrator:
                     plan.db_name_map[db.name] = created_db
                     for u in db.users:
                         target_u = plan.db_user_map.get(u.username, u.username)
-                        pw = creds["db_passwords"][u.username]
+                        pw = target_db_passwords.setdefault(u.username, creds["db_passwords"][u.username])
                         created_u = await dst_adapter.create_db_user(dst_account_id, target_u, pw)
                         plan.db_user_map[u.username] = created_u
                         await dst_adapter.grant_db_user(dst_account_id, created_db, created_u, u.privileges)
+                self.store.save_migration_credentials(job_id, creds)
 
                 # Rewrite target app config files if DB names/users/passwords changed
                 tf_details = self.store.get_steps(job_id)[1].details
                 cfg_paths = tf_details.get("config_paths") or []
                 if cfg_paths and detail.databases:
                     pass_map = {
-                        **creds["db_passwords"],
-                        **{plan.db_user_map.get(k, k): v for k, v in creds["db_passwords"].items()},
+                        **target_db_passwords,
+                        **{plan.db_user_map.get(k, k): v for k, v in target_db_passwords.items()},
                     }
                     if hasattr(dst_adapter, "read_webroot_file") and hasattr(dst_adapter, "write_webroot_file"):
                         for cpath in cfg_paths:
@@ -576,11 +582,26 @@ class MigrationOrchestrator:
                             src_pw = creds["db_passwords"][src_u]
                             dst_db = plan.db_name_map.get(db.name, db.name)
                             dst_u = plan.db_user_map.get(src_u, src_u)
+                            dst_pw = target_db_passwords.setdefault(src_u, generated["db_passwords"].get(dst_u) or src_pw)
+                            self.store.save_migration_credentials(job_id, creds)
+                            all_secrets.extend([src_pw, dst_pw])
 
-                            gz_sql = await src_helper.dump_db(db.name, src_u, src_pw)
-                            await dst_helper.import_db(dst_db, dst_u, src_pw, gz_sql)
-                            src_stats[db.name] = await src_helper.verify_db(db.name, src_u, src_pw)
-                            dst_stats[dst_db] = await dst_helper.verify_db(dst_db, dst_u, src_pw)
+                            src_host = creds.get("source_db_hosts", {}).get(db.name, "localhost")
+                            try:
+                                gz_sql = await src_helper.dump_db(db.name, src_u, src_pw, host=src_host)
+                            except DatabaseAuthenticationError:
+                                gz_sql, src_pw, src_host = await self._recover_source_db_dump(
+                                    src_helper, src_adapter, src_account_id, src_docroot, src_ftp,
+                                    steps_by_name["transfer_files"].details.get("config_paths", []),
+                                    db.name, src_u, src_pw, src_host, all_secrets,
+                                )
+                                creds["db_passwords"][src_u] = src_pw
+                                creds.setdefault("source_db_hosts", {})[db.name] = src_host
+                                self.store.save_migration_credentials(job_id, creds)
+                                self._log(job_id, "Recovered the source database password from its site config.", "transfer_databases")
+                            await dst_helper.import_db(dst_db, dst_u, dst_pw, gz_sql)
+                            src_stats[db.name] = await src_helper.verify_db(db.name, src_u, src_pw, host=src_host)
+                            dst_stats[dst_db] = await dst_helper.verify_db(dst_db, dst_u, dst_pw)
                             self._set_step(
                                 job_id,
                                 "transfer_databases",
@@ -780,6 +801,35 @@ class MigrationOrchestrator:
                     break
             self.store.update_migration_job_status(job_id, "failed")
             self._emit(job_id, "job", {"status": "failed", "error": err_msg})
+
+    async def _recover_source_db_dump(
+        self, helper, adapter, account_id: str, docroot: str, ftp_creds, config_paths: list[str],
+        db: str, user: str, rejected_password: str, rejected_host: str, all_secrets: list[Optional[str]],
+    ) -> tuple[bytes, str, str]:
+        def read_from_ftp(path: str) -> str:
+            with self._ftp_client_factory(ftp_creds) as ftp:
+                return ftp.download_bytes(path).decode("utf-8", errors="replace")
+
+        tried = {(rejected_password, rejected_host)}
+        for path in sorted(config_paths, key=lambda name: (name.count("/"), name)):
+            try:
+                if hasattr(adapter, "read_webroot_file"):
+                    content = await adapter.read_webroot_file(account_id, path, docroot=docroot)
+                else:
+                    content = await asyncio.to_thread(read_from_ftp, path)
+            except Exception:
+                continue
+            for entry in extract_db_credentials(path, content):
+                password, host = entry["password"], entry["host"] or "localhost"
+                if (entry["db"], entry["user"]) != (db, user) or not password or (password, host) in tried:
+                    continue
+                tried.add((password, host))
+                all_secrets.append(password)
+                try:
+                    return await helper.dump_db(db, user, password, host=host), password, host
+                except DatabaseAuthenticationError:
+                    continue
+        raise DatabaseAuthenticationError(f"Source MySQL rejected the credentials for {user} on {db}. Update the source database password.")
 
     async def _deploy_helper(self, adapter, account_id: str, helper, docroot: str = "") -> None:
         if hasattr(adapter, "write_webroot_file") and hasattr(helper, "render_script"):
@@ -1041,7 +1091,7 @@ class MigrationOrchestrator:
 
             # Estimate the ZIP and staged files using their raw sizes. Check the actual
             # compressed size before sending, since a single large file may compress well.
-            planning_limit = min(source_free, archive_budget) if archive_budget is not None else source_free
+            planning_limit = min(source_free, archive_budget or _ZIP_CREATE_BATCH_BYTES)
             count = 0
             estimated_zip = 0
             unpacked = 0
@@ -1056,6 +1106,7 @@ class MigrationOrchestrator:
                 unpacked += size
 
             reduced = False
+            busy_retries = 0
             while True:
                 if stop_ev.is_set():
                     raise InterruptedError("Stopped")
@@ -1066,8 +1117,9 @@ class MigrationOrchestrator:
                 end_pct = 25 + 72 * (len(completed_paths) + cursor + count) // len(inventory)
                 self._set_step(
                     job_id, "transfer_files", progress_pct=start_pct,
-                    message=f"Compressing ZIP batch {batch_id + 1} ({count:,} entries)...",
+                    message=f"Compressing ZIP batch {batch_id + 1} ({count:,} entries, {batch_bytes:,} source bytes)...",
                 )
+                zip_info = None
                 try:
                     zip_info = await src_helper.create_zip([path for path, _ in selected])
                     if zip_info["manifest"] != expected:
@@ -1101,10 +1153,23 @@ class MigrationOrchestrator:
                             await dst_helper.discard_zip_batches([batch_id])
                             self.store.delete_file_batch(job_id, batch_id)
                         raise RuntimeError(f"Staged ZIP batch {batch_id + 1} does not match the source inventory.")
-                except (SourceZipWriteError, TargetZipWriteError) as exc:
+                except PhpHelperBusyError:
+                    if zip_info is not None or busy_retries >= 5:
+                        raise
+                    await asyncio.to_thread(stop_ev.wait, min(2 ** busy_retries, 8))
+                    busy_retries += 1
+                    continue
+                except (SourceZipWriteError, TargetZipWriteError, PhpHelperRetryableError) as exc:
+                    timed_out = isinstance(exc, PhpHelperRetryableError)
+                    if timed_out and zip_info is not None:
+                        raise
                     if count == 1:
                         raise RuntimeError(f"Cannot stage {selected[0][0]} in a one-entry ZIP. {exc}") from exc
-                    source_space = await src_helper.release_source_zip()
+                    if not timed_out:
+                        source_space = await src_helper.release_source_zip()
+                    # After a gateway timeout the old PHP request can still hold
+                    # the lock. The next create replaces its ZIP once it releases it.
+                    busy_retries = 0
                     count //= 2
                     reduced = True
                     self._log(
@@ -1116,7 +1181,7 @@ class MigrationOrchestrator:
                 break
 
             if reduced:
-                archive_budget = sum(entry_costs[cursor:cursor + count])
+                archive_budget = min(planning_limit, sum(entry_costs[cursor:cursor + count]))
             batches[batch_id] = record
             staged_bytes += batch_bytes
             target_ceiling = target_free - batch_bytes

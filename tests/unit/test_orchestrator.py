@@ -15,7 +15,7 @@ from hostingsync.core.models import (
 )
 from hostingsync.core.orchestrator import MigrationOrchestrator
 from hostingsync.core.state import StateStore
-from hostingsync.transport.php_helper import TargetZipWriteError
+from hostingsync.transport.php_helper import DatabaseAuthenticationError, TargetZipWriteError
 
 
 class MockMigrationAdapter:
@@ -134,6 +134,56 @@ class MockFtpClient:
 
     def upload_bytes(self, path, data):
         MockFtpClient.files[path] = data
+
+
+@pytest.mark.asyncio
+async def test_db_retry_recovers_source_credentials_and_preserves_target_password(tmp_path, monkeypatch):
+    store = StateStore(tmp_path / "migration.db")
+    src = store.create_server("Source", ServerAuth(panel_type="plesk", host="src.example"))
+    dst = store.create_server("Target", ServerAuth(panel_type="cpanel", host="dst.example"))
+    calls = []
+
+    class DbHelper(MockPhpHelper):
+        async def dump_db(self, db, user, password, host="localhost"):
+            calls.append(("dump", password, host))
+            if password != "SourcePassword":
+                raise DatabaseAuthenticationError("Access denied")
+            return b"sql"
+
+        async def import_db(self, db, user, password, gz_sql, host="localhost"):
+            calls.append(("import", password, host))
+            return {"ok": True}
+
+    monkeypatch.setattr(MockFtpClient, "files", {
+        "wp-config.php": (
+            b"define('DB_NAME','wp_arp'); define('DB_USER','wp_u1'); "
+            b"define('DB_PASSWORD','SourcePassword'); define('DB_HOST','db.internal');"
+        ),
+        "demo/wp-config.php": (
+            b"define('DB_NAME','wp_arp'); define('DB_USER','wp_u1'); define('DB_PASSWORD','DemoPassword');"
+        ),
+    })
+    orch = MigrationOrchestrator(
+        store, adapter_factory=MockMigrationAdapter, php_helper_factory=DbHelper,
+        ftp_client_factory=MockFtpClient,
+    )
+    job_id = await orch.build_plan(src, dst, "arp.pk", "arp", "arp.pk")
+    store.save_migration_credentials(job_id, {"db_passwords": {"wp_u1": "TargetPassword"}})
+    store.update_step(job_id, "transfer_files", status="done", details={"config_paths": ["demo/wp-config.php", "wp-config.php"]})
+    for step in ("create_account", "provision_databases", "create_mailboxes", "sync_mail"):
+        store.update_step(job_id, step, status="done")
+    orch.retry_step(job_id, "transfer_databases")
+    await orch._tasks[job_id]
+
+    job = store.get_migration_job(job_id)
+    assert job.status == "ready_for_cutover"
+    assert calls == [
+        ("dump", "TargetPassword", "localhost"),
+        ("dump", "SourcePassword", "db.internal"),
+        ("import", "TargetPassword", "localhost"),
+    ]
+    assert job.credentials_map["db_passwords"]["wp_u1"] == "SourcePassword"
+    assert job.credentials_map["target_db_passwords"]["wp_u1"] == "TargetPassword"
 
 
 @pytest.mark.asyncio

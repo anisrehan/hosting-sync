@@ -14,7 +14,8 @@ from hostingsync.core.models import AccountDetail, AccountSummary, FtpCredential
 from hostingsync.core.orchestrator import MigrationOrchestrator
 from hostingsync.core.state import StateStore
 from hostingsync.transport.php_helper import (
-    PhpHelperClient, PhpHelperRetryableError, SourceZipWriteError, TargetZipWriteError, render_php_helper,
+    DatabaseAuthenticationError, PhpHelperClient, PhpHelperRetryableError,
+    SourceZipWriteError, TargetZipWriteError, render_php_helper,
 )
 
 
@@ -196,6 +197,40 @@ async def test_php_helper_stops_upload_after_target_write_failure(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_db_helper_preserves_mysql_error_without_following_redirects():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.url.host, request.url.params["action"]))
+        if request.url.params["action"] == "ping":
+            assert not request.content
+            return httpx.Response(200, json={"ok": True, "has_mysqli": True})
+        if request.url.host != "192.0.2.1":
+            return httpx.Response(301, headers={"Location": "https://example.com/"})
+        return httpx.Response(500, json={"error": "Access denied", "code": "db_auth_failed"})
+
+    client = PhpHelperClient(None, "example.com", server_ip="192.0.2.1", transport=httpx.MockTransport(handler))
+    with pytest.raises(DatabaseAuthenticationError, match="Access denied"):
+        await client.dump_db("database", "user", "secret")
+    assert calls == [("192.0.2.1", "ping"), ("192.0.2.1", "dump")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["zip_create", "zip_extract"])
+async def test_zip_gateway_timeout_is_retryable(action):
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["action"] == action
+        return httpx.Response(504, text="Gateway Time-out")
+
+    client = PhpHelperClient(None, domain="example.com", transport=httpx.MockTransport(handler))
+    with pytest.raises(PhpHelperRetryableError, match=rf"{action} failed.*HTTP 504"):
+        if action == "zip_create":
+            await client.create_zip(["index.php"])
+        else:
+            await client.extract_zip(client.target_zip_name)
+
+
+@pytest.mark.asyncio
 async def test_zip_extract_timeout_identifies_the_failed_action():
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.extensions["timeout"]["read"] == 60.0
@@ -225,7 +260,8 @@ def _wait_for_port(port: int, timeout: float = 3.0) -> None:
 
 
 @pytest.mark.asyncio
-async def test_real_php_zip_create_and_batched_stream_extract(tmp_path, monkeypatch):
+@pytest.mark.parametrize("source_error", [SourceZipWriteError("Source quota exceeded"), PhpHelperRetryableError("HTTP 504")])
+async def test_real_php_zip_create_and_batched_stream_extract(tmp_path, monkeypatch, source_error):
     php_bin = shutil.which("php")
     if not php_bin:
         pytest.skip("php binary not installed")
@@ -470,7 +506,7 @@ async def test_real_php_zip_create_and_batched_stream_extract(tmp_path, monkeypa
             selections.append(paths)
             if len(selections) == 1:
                 assert len(paths) > 1
-                raise SourceZipWriteError("Source quota exceeded")
+                raise source_error
             return await original_create(paths)
 
         async def run_transfer(orchestrator, receiver):
