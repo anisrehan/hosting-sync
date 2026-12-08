@@ -183,7 +183,7 @@ function hs_is_skipped_entry($rel) {
 function hs_is_known_config($rel) {
     $norm = strtolower(ltrim(str_replace('\\', '/', $rel), '/'));
     $base = basename($norm);
-    if ($base === 'wp-config.php' || $base === '.env' || $base === 'configuration.php') return true;
+    if (in_array($base, ['wp-config.php', 'config.php', '.env', 'configuration.php'], true)) return true;
     if (substr($norm, -15) === 'app/etc/env.php' || substr($norm, -26) === 'sites/default/settings.php') return true;
     return false;
 }

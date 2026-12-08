@@ -1,4 +1,27 @@
-from hostingsync.transport.config_scan import extract_db_credentials, rewrite_config_db_credentials
+from hostingsync.transport.config_scan import extract_db_credentials, is_known_config_path, rewrite_config_db_credentials
+
+
+def test_opencart_config_extract_and_rewrite():
+    source = """<?php
+define('DB_HOSTNAME', 'localhost');
+define('DB_USERNAME', 'shop_user');
+define('DB_PASSWORD', 'shop_pass');
+define('DB_DATABASE', 'shop_db');
+define('DB_PORT', '3306');
+"""
+    path = "admin2/config.php"
+    assert is_known_config_path(path)
+    assert extract_db_credentials(path, source) == [{
+        "framework": "opencart", "file": path, "db": "shop_db", "user": "shop_user",
+        "password": "shop_pass", "host": "localhost",
+    }]
+    updated, changed = rewrite_config_db_credentials(
+        path, source, {"shop_db": "dst_shop_db"}, {"shop_user": "dst_shop_user"}, {"dst_shop_user": "new'pass"},
+    )
+    assert changed
+    assert extract_db_credentials(path, updated)[0]["password"] == "new'pass"
+    assert "define('DB_HOSTNAME', 'localhost');" in updated
+    assert "define('DB_PORT', '3306');" in updated
 
 
 def test_wordpress_extract_and_rewrite():

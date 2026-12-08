@@ -438,6 +438,7 @@ class MigrationOrchestrator:
                     for entry in extract_db_credentials(cfg_path, configs[cfg_path]):
                         if (entry["db"], entry["user"]) in known_users and entry["password"]:
                             creds["db_passwords"].setdefault(entry["user"], entry["password"])
+                            creds.setdefault("source_db_hosts", {}).setdefault(entry["db"], entry["host"] or "localhost")
                             all_secrets.append(entry["password"])
                 self.store.save_migration_credentials(job_id, creds)
 
@@ -465,6 +466,38 @@ class MigrationOrchestrator:
                 if stop_ev.is_set():
                     raise InterruptedError("Stopped")
                 self._set_step(job_id, "provision_databases", status="running", progress_pct=10, message="Checking database credentials...", mark_started=True)
+
+                tf_details = next(step.details for step in self.store.get_steps(job_id) if step.step_name == "transfer_files")
+                cfg_paths = set(tf_details.get("config_paths") or [])
+                # Older runs copied OpenCart files without recognizing them as configs.
+                unscanned_configs = sorted(
+                    (path for path, info in tf_details.get("src_manifest", {}).items()
+                     if path not in cfg_paths and path.rsplit("/", 1)[-1].lower() == "config.php"
+                     and 0 < info.get("size", 0) <= 1024 * 1024),
+                    key=lambda path: (path.count("/"), path),
+                )
+                if unscanned_configs:
+                    copied_configs = await self._read_copied_configs(
+                        dst_adapter, dst_account_id, job.target_domain, unscanned_configs,
+                    )
+                    known_users = {(db.name, user.username) for db in detail.databases for user in db.users}
+                    recovered = set()
+                    for path, content in copied_configs.items():
+                        for entry in extract_db_credentials(path, content):
+                            db_name, user, password = entry["db"], entry["user"], entry["password"]
+                            if (db_name, user) not in known_users or not password:
+                                continue
+                            cfg_paths.add(path)
+                            if not creds["db_passwords"].get(user):
+                                creds["db_passwords"][user] = password
+                                recovered.add(user)
+                                all_secrets.append(password)
+                            creds.setdefault("source_db_hosts", {}).setdefault(db_name, entry["host"] or "localhost")
+                    self.store.save_migration_credentials(job_id, creds)
+                    self.store.update_step(job_id, "transfer_files", details={**tf_details, "config_paths": sorted(cfg_paths)})
+                    if recovered:
+                        self._log(job_id, f"Recovered {len(recovered)} database password(s) from copied OpenCart configuration.",
+                                  "provision_databases")
 
                 missing_db_users: list[str] = []
                 for db in detail.databases:
@@ -504,15 +537,13 @@ class MigrationOrchestrator:
                 self.store.save_migration_credentials(job_id, creds)
 
                 # Rewrite target app config files if DB names/users/passwords changed
-                tf_details = self.store.get_steps(job_id)[1].details
-                cfg_paths = tf_details.get("config_paths") or []
                 if cfg_paths and detail.databases:
                     pass_map = {
                         **target_db_passwords,
                         **{plan.db_user_map.get(k, k): v for k, v in target_db_passwords.items()},
                     }
                     if hasattr(dst_adapter, "read_webroot_file") and hasattr(dst_adapter, "write_webroot_file"):
-                        for cpath in cfg_paths:
+                        for cpath in sorted(cfg_paths):
                             try:
                                 raw = await dst_adapter.read_webroot_file(dst_account_id, cpath, docroot="")
                                 updated, changed = rewrite_config_db_credentials(
@@ -527,7 +558,7 @@ class MigrationOrchestrator:
                         try:
                             def _rewrite_configs():
                                 with self._ftp_client_factory(dst_ftp) as ftp:
-                                    for cpath in cfg_paths:
+                                    for cpath in sorted(cfg_paths):
                                         try:
                                             raw = ftp.download_bytes(cpath).decode("utf-8", errors="replace")
                                             updated, changed = rewrite_config_db_credentials(
@@ -804,6 +835,32 @@ class MigrationOrchestrator:
                     break
             self.store.update_migration_job_status(job_id, "failed")
             self._emit(job_id, "job", {"status": "failed", "error": err_msg})
+
+    async def _read_copied_configs(self, adapter, account_id: str, domain: str, paths: list[str]) -> dict[str, str]:
+        configs = {}
+        if hasattr(adapter, "read_webroot_file"):
+            for path in paths:
+                try:
+                    configs[path] = await adapter.read_webroot_file(account_id, path)
+                except Exception:
+                    continue
+            return configs
+
+        ftp_creds = await adapter.create_temp_ftp(account_id, domain=domain)
+        try:
+            def read_configs() -> dict[str, str]:
+                with self._ftp_client_factory(ftp_creds) as ftp:
+                    for path in paths:
+                        try:
+                            configs[path] = ftp.download_bytes(path).decode("utf-8", errors="replace")
+                        except Exception:
+                            continue
+                return configs
+
+            return await asyncio.to_thread(read_configs)
+        finally:
+            if ftp_creds.temporary:
+                await adapter.delete_temp_ftp(account_id, ftp_creds.username, domain)
 
     async def _recover_source_db_dump(
         self, helper, adapter, account_id: str, docroot: str, ftp_creds, config_paths: list[str],

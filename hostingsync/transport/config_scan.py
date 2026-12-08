@@ -3,13 +3,17 @@ from pathlib import Path
 import re
 from typing import Optional
 
-_CONFIG_BASENAMES = {"wp-config.php", ".env", "configuration.php", "env.php"}
+_CONFIG_BASENAMES = {"wp-config.php", "config.php", ".env", "configuration.php", "env.php"}
 
-_WP_DEFINE_RE = re.compile(
-    r"""define\s*\(\s*(['"])(?P<key>DB_NAME|DB_USER|DB_PASSWORD|DB_HOST)\1\s*,\s*(?P<q>['"])(?P<val>(?:\\.|(?!\3).)*)\3\s*\)""",
+_DB_DEFINE_RE = re.compile(
+    r"""define\s*\(\s*(['"])(?P<key>DB_NAME|DB_USER|DB_DATABASE|DB_USERNAME|DB_PASSWORD|DB_HOST|DB_HOSTNAME)\1\s*,\s*(?P<q>['"])(?P<val>(?:\\.|(?!\3).)*)\3\s*\)""",
     re.IGNORECASE,
 )
 
+_PHP_CONFIG_KEYS = {
+    "wp-config.php": ("wordpress", {"DB_NAME": "db", "DB_USER": "user", "DB_PASSWORD": "password", "DB_HOST": "host"}),
+    "config.php": ("opencart", {"DB_DATABASE": "db", "DB_USERNAME": "user", "DB_PASSWORD": "password", "DB_HOSTNAME": "host"}),
+}
 _ENV_LINE_RE = re.compile(
     r"""^(?P<prefix>\s*(?:export\s+)?(?P<key>DB_DATABASE|DB_USERNAME|DB_PASSWORD|DB_HOST)\s*=\s*)(?P<q>['"]?)(?P<val>.*?)(?P=q)\s*(?:#.*)?$""",
     re.MULTILINE,
@@ -50,19 +54,14 @@ def extract_db_credentials(filename: str, content: str) -> list[dict]:
     base = Path(lower).name
     found: dict[str, str] = {}
 
-    if base == "wp-config.php":
-        for m in _WP_DEFINE_RE.finditer(content):
-            k = m.group("key").upper()
-            v = _unescape_php(m.group("val"))
-            if k == "DB_NAME":
-                found["db"] = v
-            elif k == "DB_USER":
-                found["user"] = v
-            elif k == "DB_PASSWORD":
-                found["password"] = v
-            elif k == "DB_HOST":
-                found["host"] = v
-        framework = "wordpress"
+    if base in _PHP_CONFIG_KEYS:
+        framework, keys = _PHP_CONFIG_KEYS[base]
+        for m in _DB_DEFINE_RE.finditer(content):
+            key = keys.get(m.group("key").upper())
+            if key:
+                found[key] = _unescape_php(m.group("val"))
+        if base == "config.php" and not (found.get("db") and found.get("user")):
+            return []
     elif base == ".env":
         for m in _ENV_LINE_RE.finditer(content):
             k = m.group("key").upper()
@@ -146,23 +145,23 @@ def rewrite_config_db_credentials(
     base = Path(lower).name
     changed = False
 
-    if base == "wp-config.php":
-        def repl_wp(m: re.Match) -> str:
-            nonlocal changed
-            k = m.group("key").upper()
-            q = m.group("q")
-            if k == "DB_NAME" and new_db != old_db:
-                changed = True
-                return f"define({m.group(1)}{m.group('key')}{m.group(1)}, {q}{_escape_php(new_db, q)}{q})"
-            if k == "DB_USER" and new_user != old_user:
-                changed = True
-                return f"define({m.group(1)}{m.group('key')}{m.group(1)}, {q}{_escape_php(new_user, q)}{q})"
-            if k == "DB_PASSWORD" and new_pass is not None and new_pass != _unescape_php(m.group("val")):
-                changed = True
-                return f"define({m.group(1)}{m.group('key')}{m.group(1)}, {q}{_escape_php(new_pass, q)}{q})"
-            return m.group(0)
+    if base in _PHP_CONFIG_KEYS:
+        _, keys = _PHP_CONFIG_KEYS[base]
 
-        new_content = _WP_DEFINE_RE.sub(repl_wp, content)
+        def repl_define(m: re.Match) -> str:
+            nonlocal changed
+            key = keys.get(m.group("key").upper())
+            q = m.group("q")
+            value = {"db": new_db, "user": new_user, "password": new_pass}.get(key)
+            if value is None or value == _unescape_php(m.group("val")):
+                return m.group(0)
+            changed = True
+            start = m.start("val") - m.start()
+            end = m.end("val") - m.start()
+            original = m.group(0)
+            return original[:start] + _escape_php(value, q) + original[end:]
+
+        new_content = _DB_DEFINE_RE.sub(repl_define, content)
         return new_content, changed
 
     if base == ".env":

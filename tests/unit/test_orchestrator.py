@@ -137,6 +137,36 @@ class MockFtpClient:
 
 
 @pytest.mark.asyncio
+async def test_opencart_retry_recovers_from_already_copied_configs(tmp_path, monkeypatch):
+    store = StateStore(tmp_path / "opencart.db")
+    src = store.create_server("Source", ServerAuth(panel_type="plesk", host="src.example"))
+    dst = store.create_server("Target", ServerAuth(panel_type="cpanel", host="dst.example"))
+    config = (b"define('DB_DATABASE','wp_arp'); define('DB_USERNAME','wp_u1'); "
+              b"define('DB_PASSWORD','SourcePassword'); define('DB_HOSTNAME','localhost');")
+    paths = ["config.php", "admin2/config.php"]
+    monkeypatch.setattr(MockFtpClient, "files", dict.fromkeys(paths, config))
+    orch = MigrationOrchestrator(
+        store, adapter_factory=MockMigrationAdapter, php_helper_factory=MockPhpHelper,
+        ftp_client_factory=MockFtpClient,
+    )
+    job_id = await orch.build_plan(src, dst, "arp.pk", "arp", "arp.pk")
+    store.update_step(job_id, "transfer_files", status="done", details={
+        "src_manifest": {path: {"size": len(config)} for path in paths}, "config_paths": [],
+    })
+    for step in ("create_account", "create_mailboxes", "sync_mail"):
+        store.update_step(job_id, step, status="done")
+    store.update_step(job_id, "provision_databases", status="waiting_input")
+    orch.retry_step(job_id, "provision_databases")
+    await orch._tasks[job_id]
+    job = store.get_migration_job(job_id)
+    assert job.status == "ready_for_cutover"
+    assert job.credentials_map["db_passwords"]["wp_u1"] == "SourcePassword"
+    for path in paths:
+        assert b"DB_DATABASE','arp_wp_arp'" in MockFtpClient.files[path]
+        assert b"DB_USERNAME','arp_wp_u1'" in MockFtpClient.files[path]
+
+
+@pytest.mark.asyncio
 async def test_db_retry_recovers_source_credentials_and_preserves_target_password(tmp_path, monkeypatch):
     store = StateStore(tmp_path / "migration.db")
     src = store.create_server("Source", ServerAuth(panel_type="plesk", host="src.example"))
