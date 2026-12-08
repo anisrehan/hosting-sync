@@ -93,11 +93,19 @@ class DnsRecord(BaseModel):
 class AccountSummary(BaseModel):
     username: str
     primary_domain: str
+    hosting_username: str = ""
     email: str = ""
     plan: str = ""
     ip: str = ""
     disk_used_mb: Optional[float] = None
-    suspended: bool = False
+    suspended: Optional[bool] = False
+
+
+class HostingPlan(BaseModel):
+    name: str
+    disk_quota_mb: Optional[float] = None
+    unlimited: bool = False
+    guid: str = ""
 
 
 class AccountDetail(BaseModel):

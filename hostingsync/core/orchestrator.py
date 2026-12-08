@@ -28,6 +28,7 @@ from hostingsync.transport.php_helper import (
     PhpHelperClient,
     PhpHelperBusyError,
     PhpHelperRetryableError,
+    PhpHelperWebServerForbidden,
     SourceZipWriteError,
     TargetZipWriteError,
 )
@@ -180,6 +181,8 @@ class MigrationOrchestrator:
                     db_user_map[u.username] = u.username
 
         warnings: list[str] = []
+        if detail.summary.suspended:
+            warnings.append("The source account is suspended. Confirm that its files and databases are accessible before starting.")
         if dst_srv.last_capabilities and not dst_srv.last_capabilities.can_create_accounts:
             warnings.append(
                 "Target server probe indicates account creation privilege may be missing."
@@ -1393,6 +1396,7 @@ class MigrationOrchestrator:
             start_idx = 0
             batch_limit = _ZIP_EXTRACT_WINDOW if stage_batch is not None else 1000
             extract_retries = 0
+            retried_forbidden = False
             has_exp_size = "expected_size" in extract_params
             while True:
                 if stop_ev.is_set():
@@ -1408,6 +1412,19 @@ class MigrationOrchestrator:
                     ext_kwargs["batch"] = stage_batch
                 try:
                     batch = await dst_helper.extract_zip(remote_zip_name, **ext_kwargs)
+                except PhpHelperWebServerForbidden as exc:
+                    if stage_batch is None:
+                        raise
+                    context = f"ZIP batch {stage_batch + 1}, entry {start_idx + 1:,}"
+                    if retried_forbidden:
+                        raise RuntimeError(f"{context}. {exc}") from exc
+                    retried_forbidden = True
+                    self._log(
+                        job_id, f"{context}. Retrying the same extraction request after a web server 403.",
+                        "transfer_files", level="warning", secrets_list=all_secrets,
+                    )
+                    await asyncio.to_thread(stop_ev.wait, 5)
+                    continue
                 except PhpHelperRetryableError as exc:
                     if stage_batch is None or extract_retries >= 4:
                         raise

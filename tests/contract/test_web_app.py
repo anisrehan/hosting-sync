@@ -239,8 +239,14 @@ def test_web_app_migration_plan_and_runner(tmp_path, monkeypatch):
         data={"csrf_token": csrf, "name": "Dst cPanel", "panel_type": "cpanel", "host": "s75.example.com", "port": "2087", "username": "webcare", "password": "p"},
     )
 
-    assert client.get("/api/servers/1/accounts-json").status_code == 200
+    accounts = client.get("/api/servers/1/accounts-json").json()
+    assert accounts[0]["suspended"] is False
+    assert accounts[0]["disk_used_mb"] == 128
+    assert accounts[0]["plan"] == "Default"
     assert client.get("/api/servers/2/plans-json").json() == ["Default"]
+    assert client.get("/api/servers/2/plans-json?details=true").json() == [
+        {"name": "Default", "disk_quota_mb": None, "unlimited": False}
+    ]
 
     r = client.post(
         "/migrations/new",

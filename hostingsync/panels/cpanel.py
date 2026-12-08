@@ -17,6 +17,7 @@ from hostingsync.core.models import (
     DomainInfo,
     ForwarderInfo,
     FtpCredentials,
+    HostingPlan,
     MailboxInfo,
     ServerAuth,
 )
@@ -262,11 +263,24 @@ class CPanelAdapter:
             return result
 
     async def list_plans(self) -> list[str]:
+        return [plan.name for plan in await self.list_plan_details()]
+
+    async def list_plan_details(self) -> list[HostingPlan]:
         async with self._client() as client:
             base_url, headers, _ = await self._authenticate(client)
             data = await self._whm_call(client, base_url, headers, "listpkgs")
             pkgs = data.get("pkg") or []
-            return [str(p["name"]) for p in pkgs if isinstance(p, dict) and p.get("name")]
+        plans = []
+        for pkg in pkgs:
+            if not isinstance(pkg, dict) or not pkg.get("name"):
+                continue
+            quota = pkg.get("QUOTA", pkg.get("quota"))
+            unlimited = str(quota).strip().lower() in {"0", "unlimited"}
+            plans.append(HostingPlan(
+                name=str(pkg["name"]), disk_quota_mb=None if unlimited else _parse_disk_mb(quota),
+                unlimited=unlimited,
+            ))
+        return plans
 
     async def get_server_ip(self) -> str:
         import ipaddress

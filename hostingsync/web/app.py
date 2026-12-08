@@ -1,5 +1,6 @@
 """FastAPI application factory and routes for hosting-sync."""
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -51,6 +52,9 @@ def create_app(
     app = FastAPI(title="hosting-sync", version=__version__)
     app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
     templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
+    templates.env.globals["asset_revision"] = hashlib.sha256(
+        (_STATIC_DIR / "app.css").read_bytes() + (_STATIC_DIR / "app.js").read_bytes()
+    ).hexdigest()[:12]
     app.state.store = store
     app.state.orchestrator = orch
 
@@ -489,8 +493,11 @@ def create_app(
                     {
                         "identifier": a.primary_domain if srv.auth.panel_type == "plesk" else a.username,
                         "username": a.username,
+                        "hosting_username": a.hosting_username,
                         "domain": a.primary_domain,
                         "plan": a.plan,
+                        "disk_used_mb": a.disk_used_mb,
+                        "suspended": a.suspended,
                     }
                     for a in accts
                 ]
@@ -499,7 +506,7 @@ def create_app(
             raise HTTPException(status_code=502, detail=str(exc))
 
     @app.get("/api/servers/{server_id}/plans-json", response_class=JSONResponse)
-    async def server_plans_json(request: Request, server_id: int):
+    async def server_plans_json(request: Request, server_id: int, details: bool = False):
         session = _session_user(request)
         if not session:
             raise HTTPException(status_code=401, detail="Authentication required.")
@@ -507,8 +514,17 @@ def create_app(
         if not srv:
             raise HTTPException(status_code=404, detail="Server not found.")
         try:
-            plans = await make_adapter(srv.auth).list_plans()
-            return JSONResponse(plans)
+            adapter = make_adapter(srv.auth)
+            if details and hasattr(adapter, "list_plan_details"):
+                plans = await adapter.list_plan_details()
+                return JSONResponse([
+                    {"name": p.name, "disk_quota_mb": p.disk_quota_mb, "unlimited": p.unlimited}
+                    for p in plans
+                ])
+            names = await adapter.list_plans()
+            return JSONResponse(
+                [{"name": name, "disk_quota_mb": None, "unlimited": False} for name in names] if details else names
+            )
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc))
 
@@ -591,6 +607,11 @@ def create_app(
                     "active_nav": "migrations",
                     "servers": store.list_servers(),
                     "policy": policy_val,
+                    "form_values": {
+                        "source_server_id": source_server_id, "target_server_id": target_server_id,
+                        "source_account": source_account, "target_username": target_username,
+                        "target_domain": target_domain, "target_plan": target_plan,
+                    },
                     "error": f"Could not build migration plan: {exc}",
                 },
                 400,

@@ -53,7 +53,9 @@
           {{ "%.1f MB"|format(acct.disk_used_mb) if acct.disk_used_mb is not none else "—" }}
         </td>
         <td>
-          {% if acct.suspended %}
+          {% if acct.suspended is none %}
+          <span class="badge badge-neutral">Unknown</span>
+          {% elif acct.suspended %}
           <span class="badge badge-error">Suspended</span>
           {% else %}
           <span class="badge badge-hybrid_ssh">Active</span>

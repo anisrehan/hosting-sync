@@ -327,75 +327,286 @@
 // ------------------------------------------------------------------
 (() => {
   const srcServerSel = document.getElementById("mig-src-server");
-  const srcAccountSel = document.getElementById("mig-src-account");
-  const dstServerSel = document.getElementById("mig-dst-server");
-  const dstPlanSel = document.getElementById("mig-dst-plan");
-  const targetUserIn = document.getElementById("mig-target-user");
-  const targetDomainIn = document.getElementById("mig-target-domain");
+  if (srcServerSel) {
+    const accountRows = document.getElementById("mig-src-accounts");
+    const filter = document.getElementById("mig-account-filter");
+    const targetServer = document.getElementById("mig-dst-server");
+    const planSelect = document.getElementById("mig-dst-plan");
+    const targetUser = document.getElementById("mig-target-user");
+    const targetDomain = document.getElementById("mig-target-domain");
+    const summary = document.getElementById("mig-account-summary");
+    const targetMatch = document.getElementById("mig-target-match");
+    const planCheck = document.getElementById("mig-plan-check");
+    const serverCheck = document.getElementById("mig-server-check");
+    const normalize = (value = "") => value.trim().toLowerCase();
+    const domainKey = (domain) => normalize(domain).replace(/\.$/, "");
+    const names = (account) => [account.hosting_username, account.username].filter(Boolean).map(normalize);
+    const cpanel = () => targetServer.selectedOptions[0].dataset.panel === "cpanel";
+    const sizeText = (mb) => mb >= 1024 ? `${(mb / 1024).toFixed(1)} GiB` : `${mb.toLocaleString(undefined, { maximumFractionDigits: 1 })} MiB`;
+    const statusText = (account) => account.suspended == null ? "Unknown" : account.suspended ? "Suspended" : "Active";
+    const statusClass = (account) => account.suspended == null ? "badge-neutral" : account.suspended ? "badge-error" : "badge-hybrid_ssh";
+    const diskText = (account) => account.disk_used_mb == null ? "Unknown" : sizeText(account.disk_used_mb);
+    const selectedAccount = () => accounts.find((account) => account.identifier === chosenAccount);
 
-  async function loadSourceAccounts() {
-    if (!srcServerSel || !srcAccountSel || !srcServerSel.value) return;
-    srcAccountSel.innerHTML = '<option value="">Loading accounts...</option>';
-    try {
-      const resp = await fetch(`/api/servers/${srcServerSel.value}/accounts-json`);
-      const data = await resp.json();
-      if (!resp.ok || !Array.isArray(data) || !data.length) {
-        srcAccountSel.innerHTML = '<option value="">No accounts found</option>';
+    let accounts = [];
+    let accountsMessage = "Loading accounts…";
+    let targetAccounts = [];
+    let targetAccountState = "loading";
+    let plans = [];
+    let planState = "loading";
+    let sourceRequest = 0;
+    let targetRequest = 0;
+    let userEdited = Boolean(targetUser.value);
+    let domainEdited = Boolean(targetDomain.value);
+    let manualPlan = planSelect.dataset.manual === "true";
+    let pendingAccount = accountRows.dataset.selected;
+    let chosenAccount = "";
+    let pendingPlan = planSelect.dataset.selected;
+
+    async function fetchList(url) {
+      const response = await fetch(url);
+      if (!response.ok) throw new Error("Panel request failed");
+      const result = await response.json();
+      if (!Array.isArray(result)) throw new Error("Unexpected panel response");
+      return result;
+    }
+
+    function sameAccount(account, existing) {
+      return domainKey(account.domain) === domainKey(existing.domain) &&
+        names(account).some((name) => names(existing).includes(name));
+    }
+
+    function renderAccounts(preferred = chosenAccount) {
+      const query = normalize(filter.value);
+      const visible = accounts.filter((account) => normalize(
+        [account.domain, account.username, account.hosting_username, account.plan].filter(Boolean).join(" ")
+      ).includes(query));
+      const focusedAccount = accountRows.contains(document.activeElement) ? document.activeElement.value : null;
+      chosenAccount = visible.some((account) => account.identifier === preferred) ? preferred : "";
+      filter.setCustomValidity("");
+      accountRows.replaceChildren();
+      if (!visible.length) {
+        const cell = accountRows.insertRow().insertCell();
+        cell.colSpan = 5;
+        cell.textContent = accounts.length ? "No matching accounts" : accountsMessage;
         return;
       }
-      srcAccountSel.innerHTML = "";
-      for (const a of data) {
-        const opt = document.createElement("option");
-        opt.value = a.identifier;
-        opt.textContent = `${a.domain} (${a.username})`;
-        opt.dataset.username = a.username;
-        opt.dataset.domain = a.domain;
-        srcAccountSel.appendChild(opt);
+      for (const account of visible) {
+        const row = accountRows.insertRow();
+        const label = document.createElement("label");
+        const radio = document.createElement("input");
+        radio.type = "radio";
+        radio.name = "source_account";
+        radio.value = account.identifier;
+        radio.required = true;
+        radio.checked = account.identifier === chosenAccount;
+        const name = account.hosting_username || account.username;
+        label.append(radio, `${account.domain} · ${name}`);
+        row.insertCell().append(label);
+
+        const badge = document.createElement("span");
+        badge.className = `badge ${statusClass(account)}`;
+        badge.textContent = statusText(account);
+        row.insertCell().append(badge);
+        row.insertCell().textContent = diskText(account);
+        row.insertCell().textContent = account.plan || "Unknown";
+        const match = srcServerSel.value !== targetServer.value && targetAccountState === "ready" &&
+          targetAccounts.some((item) => sameAccount(account, item));
+        row.insertCell().textContent = match ? "On both servers" : "—";
+        if (account.identifier === focusedAccount) radio.focus({ preventScroll: true });
       }
-      syncSelectedAccount();
-    } catch {
-      srcAccountSel.innerHTML = '<option value="">Error loading accounts</option>';
     }
-  }
 
-  function syncSelectedAccount() {
-    const opt = srcAccountSel?.selectedOptions?.[0];
-    if (!opt || !opt.value) return;
-    if (targetUserIn && !targetUserIn.dataset.touched) {
-      targetUserIn.value = (opt.dataset.username || "").replace(/[^a-z0-9]/gi, "").toLowerCase().slice(0, 16) || "user1";
+    function recommendPlan(source) {
+      if (source?.disk_used_mb == null) return null;
+      const fits = plans.filter((plan) => plan.unlimited ||
+        (plan.disk_quota_mb != null && plan.disk_quota_mb >= source.disk_used_mb));
+      return fits.find((plan) => normalize(plan.name) === normalize(source.plan)) ||
+        fits.filter((plan) => !plan.unlimited).sort((a, b) => a.disk_quota_mb - b.disk_quota_mb)[0] ||
+        fits.find((plan) => plan.unlimited) || null;
     }
-    if (targetDomainIn && !targetDomainIn.dataset.touched) {
-      targetDomainIn.value = opt.dataset.domain || "";
-    }
-  }
 
-  async function loadTargetPlans() {
-    if (!dstServerSel || !dstPlanSel || !dstServerSel.value) return;
-    dstPlanSel.innerHTML = '<option value="">Loading plans...</option>';
-    try {
-      const resp = await fetch(`/api/servers/${dstServerSel.value}/plans-json`);
-      const plans = await resp.json();
-      dstPlanSel.innerHTML = '<option value="">(Default / Server default)</option>';
-      if (resp.ok && Array.isArray(plans)) {
-        for (const p of plans) {
-          const opt = document.createElement("option");
-          opt.value = p;
-          opt.textContent = p;
-          dstPlanSel.appendChild(opt);
+    function renderDetails() {
+      const source = selectedAccount();
+      const sameProfile = srcServerSel.value === targetServer.value;
+      serverCheck.textContent = sameProfile ? "Source and target use the same server profile. Check the destination identity." : "";
+      serverCheck.dataset.warning = String(sameProfile);
+      summary.hidden = !source;
+      if (source) {
+        const status = document.getElementById("mig-account-status");
+        status.textContent = statusText(source);
+        status.className = `badge ${statusClass(source)}`;
+        const match = document.getElementById("mig-account-match");
+        const present = !sameProfile && targetAccountState === "ready" && targetAccounts.some((item) => sameAccount(source, item));
+        match.hidden = !present;
+        match.textContent = present ? "On both servers" : "";
+        match.className = "badge badge-done";
+        document.getElementById("mig-source-plan").textContent = `Source package · ${source.plan || "Unknown"}`;
+        document.getElementById("mig-source-disk").textContent = `Disk used · ${diskText(source)}`;
+      }
+
+      const chosenDomain = domainKey(targetDomain.value);
+      const chosenUser = normalize(targetUser.value);
+      const sameDomain = targetAccounts.find((account) => chosenDomain && domainKey(account.domain) === chosenDomain);
+      const sameUser = targetAccounts.find((account) => chosenUser && names(account).includes(chosenUser));
+      const existing = sameDomain && names(sameDomain).includes(chosenUser);
+      let matchMessage = "";
+      let conflict = false;
+      if (source) {
+        if (targetAccountState === "loading") matchMessage = "Checking the target account list…";
+        else if (targetAccountState === "error") matchMessage = "Could not check for existing accounts on the target.";
+        else if (existing) {
+          matchMessage = `Matching account on target · ${statusText(sameDomain)}. Current package · ${sameDomain.plan || "Unknown"}.`;
+          if (sameDomain.disk_used_mb != null) matchMessage += ` Target disk used · ${sizeText(sameDomain.disk_used_mb)}.`;
         }
+        else if (sameDomain || (cpanel() && sameUser)) {
+          conflict = true;
+          matchMessage = sameDomain
+            ? `This domain is already assigned to ${sameDomain.hosting_username || sameDomain.username} on the target.`
+            : `This username is already assigned to ${sameUser.domain} on the target.`;
+        } else matchMessage = "No matching account in the target account list.";
       }
-    } catch {
-      dstPlanSel.innerHTML = '<option value="">(Default)</option>';
-    }
-  }
+      targetMatch.textContent = matchMessage;
+      targetMatch.dataset.warning = String(conflict);
 
-  targetUserIn?.addEventListener("input", () => { targetUserIn.dataset.touched = "true"; });
-  targetDomainIn?.addEventListener("input", () => { targetDomainIn.dataset.touched = "true"; });
-  srcServerSel?.addEventListener("change", loadSourceAccounts);
-  srcAccountSel?.addEventListener("change", syncSelectedAccount);
-  dstServerSel?.addEventListener("change", loadTargetPlans);
-  if (srcServerSel) loadSourceAccounts();
-  if (dstServerSel) loadTargetPlans();
+      const suggested = recommendPlan(source);
+      if (!manualPlan) {
+        planSelect.value = (sameDomain?.plan && plans.some((plan) => plan.name === sameDomain.plan))
+          ? sameDomain.plan : suggested?.name || "";
+      }
+      const effectivePlan = plans.find((plan) => plan.name === (sameDomain ? sameDomain.plan : planSelect.value));
+      let message = "";
+      let warning = false;
+      if (planState === "loading") message = "Loading target package quotas…";
+      else if (planState === "error") message = "Could not load target packages. Server default is available.";
+      else if (!source) message = "";
+      else if (source.disk_used_mb == null) message = "Source disk use is unavailable. Choose a package manually.";
+      else if (effectivePlan?.disk_quota_mb != null && !effectivePlan.unlimited && effectivePlan.disk_quota_mb < source.disk_used_mb) {
+        warning = true;
+        message = `Disk quota too small for ${sizeText(source.disk_used_mb)} of current source usage.`;
+      } else if (sameDomain?.disk_used_mb != null && effectivePlan?.disk_quota_mb != null && !effectivePlan.unlimited
+        && effectivePlan.disk_quota_mb - sameDomain.disk_used_mb < source.disk_used_mb) {
+        warning = true;
+        message = `About ${sizeText(Math.max(0, effectivePlan.disk_quota_mb - sameDomain.disk_used_mb))} remains in this account’s quota. Check space for staging another copy.`;
+      } else if (!sameDomain && suggested && planSelect.value === suggested.name) {
+        message = `Suggested mapping · ${source.plan || "Source account"} → ${suggested.name}. Fits current disk usage. Allow extra space for staging.`;
+      } else if (effectivePlan?.unlimited || effectivePlan?.disk_quota_mb != null) {
+        message = "Package quota fits current source usage.";
+      } else if (source) {
+        warning = true;
+        message = "No confirmed quota fit for this selection. Check the target package limit.";
+      }
+      planCheck.textContent = message;
+      planCheck.dataset.warning = String(warning);
+    }
+
+    function syncSource() {
+      const source = selectedAccount();
+      if (!userEdited) {
+        const name = source?.hosting_username || source?.username || "";
+        targetUser.value = cpanel() ? name.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 16) : name;
+      }
+      if (!domainEdited) targetDomain.value = source?.domain || "";
+      renderDetails();
+    }
+
+    async function loadSource() {
+      const request = ++sourceRequest;
+      accounts = [];
+      accountsMessage = "Loading accounts…";
+      renderAccounts();
+      syncSource();
+      try {
+        const data = await fetchList(`/api/servers/${srcServerSel.value}/accounts-json`);
+        if (request !== sourceRequest) return;
+        accounts = data;
+        accountsMessage = "No accounts found";
+      } catch {
+        if (request !== sourceRequest) return;
+        accountsMessage = "Could not load source accounts";
+      }
+      renderAccounts(pendingAccount || accounts[0]?.identifier);
+      pendingAccount = "";
+      syncSource();
+    }
+
+    async function loadTarget() {
+      const request = ++targetRequest;
+      const id = targetServer.value;
+      targetAccounts = [];
+      plans = [];
+      targetAccountState = planState = "loading";
+      planSelect.replaceChildren(new Option("Server default", ""));
+      targetUser.pattern = cpanel() ? "[a-z0-9]{1,16}" : "[A-Za-z0-9_.\\-]+";
+      document.getElementById("mig-user-hint").textContent = cpanel()
+        ? "Use 1–16 lowercase letters or digits." : "Use letters, digits, underscores, periods, or hyphens.";
+      renderAccounts();
+      syncSource();
+      await Promise.all([
+        fetchList(`/api/servers/${id}/accounts-json`).then((data) => {
+          if (request !== targetRequest) return;
+          targetAccounts = data;
+          targetAccountState = "ready";
+          renderAccounts();
+          renderDetails();
+        }).catch(() => {
+          if (request !== targetRequest) return;
+          targetAccountState = "error";
+          renderDetails();
+        }),
+        fetchList(`/api/servers/${id}/plans-json?details=true`).then((data) => {
+          if (request !== targetRequest) return;
+          plans = data;
+          planState = "ready";
+          for (const plan of plans) {
+            const cap = plan.unlimited ? "Unlimited disk" : plan.disk_quota_mb == null ? "Quota unknown" : sizeText(plan.disk_quota_mb);
+            planSelect.add(new Option(`${plan.name} · ${cap}`, plan.name));
+          }
+          if (manualPlan) {
+            if (pendingPlan && !plans.some((plan) => plan.name === pendingPlan)) {
+              planSelect.add(new Option(`${pendingPlan} · Previously selected`, pendingPlan));
+            }
+            planSelect.value = pendingPlan;
+          }
+          pendingPlan = "";
+          renderDetails();
+        }).catch(() => {
+          if (request !== targetRequest) return;
+          planState = "error";
+          if (manualPlan && pendingPlan) {
+            planSelect.add(new Option(`${pendingPlan} · Previously selected`, pendingPlan));
+            planSelect.value = pendingPlan;
+          }
+          renderDetails();
+        }),
+      ]);
+    }
+
+    filter.addEventListener("input", () => { renderAccounts(); syncSource(); });
+    accountRows.addEventListener("change", (event) => {
+      if (event.target.name !== "source_account") return;
+      chosenAccount = event.target.value;
+      syncSource();
+    });
+    accountRows.closest("form").addEventListener("submit", (event) => {
+      if (chosenAccount) return;
+      event.preventDefault();
+      filter.setCustomValidity("Choose a source account before building a migration plan.");
+      filter.reportValidity();
+    });
+    targetUser.addEventListener("input", () => { userEdited = true; renderDetails(); });
+    targetDomain.addEventListener("input", () => { domainEdited = true; renderDetails(); });
+    planSelect.addEventListener("change", () => { manualPlan = true; renderDetails(); });
+    srcServerSel.addEventListener("change", () => {
+      filter.value = "";
+      if (manualPlan) pendingPlan = planSelect.value;
+      loadSource();
+      loadTarget();
+    });
+    targetServer.addEventListener("change", () => { manualPlan = false; pendingPlan = ""; loadTarget(); });
+    loadSource();
+    loadTarget();
+  }
 
   // ------------------------------------------------------------------
   // Live Migration Runner SSE + DNS Propagation Check

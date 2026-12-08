@@ -4,8 +4,8 @@
 {% block content %}
 <div class="page-header">
   <div>
-    <h1>New Migration (Dry-Run Plan)</h1>
-    <p class="subtitle">Select source and target servers to inspect the account and build a migration plan without writing anything yet.</p>
+    <h1>New Migration</h1>
+    <p class="subtitle">Compare accounts and packages before building a dry-run plan.</p>
   </div>
   <a href="/migrations" class="btn">← Back to Migrations</a>
 </div>
@@ -15,74 +15,91 @@
 {% endif %}
 
 {% if servers | length < 2 %}
-<div class="alert alert-info">You need at least two configured server profiles (or source &amp; target) before starting a migration. <a href="/servers">Configure Servers</a></div>
+<div class="alert alert-info">Configure at least two server profiles to plan a migration. <a href="/servers">Configure Servers</a></div>
 {% else %}
-<form method="post" action="/migrations/new" class="card" style="max-width: 720px;">
+{% set values = form_values | default({}) %}
+<form method="post" action="/migrations/new" class="card migration-wizard">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 
   <div class="form-grid">
     <div class="field">
-      <label for="mig-src-server">Source Server</label>
+      <label for="mig-src-server">Source server</label>
       <select id="mig-src-server" name="source_server_id" required>
         {% for s in servers %}
-        <option value="{{ s.id }}">{{ s.name }} ({{ s.auth.panel_type | upper }})</option>
+        <option value="{{ s.id }}" {% if values.source_server_id == s.id %}selected{% endif %}>{{ s.name }} ({{ s.auth.panel_type | upper }})</option>
         {% endfor %}
       </select>
     </div>
-
     <div class="field">
-      <label for="mig-src-account">Source Account / Subscription</label>
-      <select id="mig-src-account" name="source_account" required>
-        <option value="">Select source server first...</option>
-      </select>
-    </div>
-  </div>
-
-  <div class="form-grid">
-    <div class="field">
-      <label for="mig-dst-server">Target Server</label>
+      <label for="mig-dst-server">Target server</label>
       <select id="mig-dst-server" name="target_server_id" required>
         {% for s in servers %}
-        <option value="{{ s.id }}" {% if loop.index == 2 %}selected{% endif %}>{{ s.name }} ({{ s.auth.panel_type | upper }})</option>
+        <option value="{{ s.id }}" data-panel="{{ s.auth.panel_type }}" {% if (values.target_server_id == s.id) or (not values and loop.index == 2) %}selected{% endif %}>{{ s.name }} ({{ s.auth.panel_type | upper }})</option>
         {% endfor %}
       </select>
+      <div id="mig-server-check" class="hint" role="status"></div>
     </div>
+  </div>
 
+  <fieldset>
+    <legend>Source account</legend>
     <div class="field">
-      <label for="mig-dst-plan">Target Package / Service Plan</label>
-      <select id="mig-dst-plan" name="target_plan">
-        <option value="">(Default)</option>
+      <label for="mig-account-filter">Find an account</label>
+      <input id="mig-account-filter" type="search" placeholder="Domain, username, or package">
+    </div>
+    <div class="migration-account-table" role="region" aria-label="Source accounts" tabindex="0">
+      <table aria-label="Source accounts">
+        <thead><tr>
+          <th scope="col">Account</th>
+          <th scope="col">Status</th>
+          <th scope="col">Disk used</th>
+          <th scope="col">Source package</th>
+          <th scope="col">Target match</th>
+        </tr></thead>
+        <tbody id="mig-src-accounts" data-selected="{{ values.source_account | default('') }}">
+          <tr><td colspan="5">Loading accounts…</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div id="mig-account-summary" class="migration-summary" aria-live="polite" hidden>
+      <span id="mig-account-status" class="badge"></span>
+      <span id="mig-account-match" class="badge"></span>
+      <span id="mig-source-plan"></span>
+      <span id="mig-source-disk"></span>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Destination</legend>
+    <div class="form-grid">
+      <div class="field">
+        <label for="mig-target-user">Target username</label>
+        <input id="mig-target-user" name="target_username" type="text" value="{{ values.target_username | default('') }}" required aria-describedby="mig-user-hint">
+        <span id="mig-user-hint" class="hint"></span>
+      </div>
+      <div class="field">
+        <label for="mig-target-domain">Target primary domain</label>
+        <input id="mig-target-domain" name="target_domain" type="text" value="{{ values.target_domain | default('') }}" required>
+      </div>
+    </div>
+    <div id="mig-target-match" class="hint" role="status"></div>
+    <div class="field">
+      <label for="mig-dst-plan">Target package or service plan</label>
+      <select id="mig-dst-plan" name="target_plan" data-selected="{{ values.target_plan | default('') }}" {% if values %}data-manual="true"{% endif %} aria-describedby="mig-plan-check">
+        <option value="">Server default</option>
       </select>
+      <div id="mig-plan-check" class="hint" role="status"></div>
     </div>
-  </div>
-
-  <div class="form-grid">
-    <div class="field">
-      <label for="mig-target-user">Target Username</label>
-      <span class="hint">cPanel max 16 lowercase letters/digits</span>
-      <input id="mig-target-user" name="target_username" type="text" required pattern="[a-z0-9]{1,16}">
-      <div class="error-msg">Use 1–16 lowercase alphanumeric characters.</div>
-    </div>
-
-    <div class="field">
-      <label for="mig-target-domain">Target Primary Domain</label>
-      <input id="mig-target-domain" name="target_domain" type="text" required>
-    </div>
-  </div>
+  </fieldset>
 
   <div class="field">
-    <label for="mig-policy">Password Fallback Policy (when password isn't recoverable)</label>
+    <label for="mig-policy">Password fallback policy</label>
     <select id="mig-policy" name="password_policy">
-      <option value="pause_and_ask" {% if policy == "pause_and_ask" %}selected{% endif %}>
-        Pause and ask user (recommended for multi-user accounts)
-      </option>
-      <option value="auto_generate" {% if policy == "auto_generate" %}selected{% endif %}>
-        Auto-generate strong passwords &amp; show in report (best for single-owner moves)
-      </option>
+      <option value="pause_and_ask" {% if policy == "pause_and_ask" %}selected{% endif %}>Pause and ask for missing passwords</option>
+      <option value="auto_generate" {% if policy == "auto_generate" %}selected{% endif %}>Auto-generate missing passwords</option>
     </select>
   </div>
-
-  <button type="submit" class="btn btn-primary">Build Dry-Run Plan →</button>
+  <button type="submit" class="btn btn-primary">Build Dry-Run Plan</button>
 </form>
 {% endif %}
 {% endblock %}

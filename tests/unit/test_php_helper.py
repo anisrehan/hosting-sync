@@ -14,7 +14,7 @@ from hostingsync.core.models import AccountDetail, AccountSummary, FtpCredential
 from hostingsync.core.orchestrator import MigrationOrchestrator
 from hostingsync.core.state import StateStore
 from hostingsync.transport.php_helper import (
-    DatabaseAuthenticationError, PhpHelperClient, PhpHelperRetryableError,
+    DatabaseAuthenticationError, PhpHelperClient, PhpHelperRetryableError, PhpHelperWebServerForbidden,
     SourceZipWriteError, TargetZipWriteError, render_php_helper,
 )
 
@@ -213,6 +213,23 @@ async def test_db_helper_preserves_mysql_error_without_following_redirects():
     with pytest.raises(DatabaseAuthenticationError, match="Access denied"):
         await client.dump_db("database", "user", "secret")
     assert calls == [("192.0.2.1", "ping"), ("192.0.2.1", "dump")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("html_block", [True, False])
+async def test_zip_helper_distinguishes_web_server_and_php_forbidden(html_block):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.params["action"] == "ping":
+            return httpx.Response(200, json={"ok": True})
+        if html_block:
+            return httpx.Response(403, text="<html>Forbidden</html>", headers={"Content-Type": "text/html"})
+        return httpx.Response(403, json={"ok": False, "error": "Forbidden"})
+
+    client = PhpHelperClient(None, "example.com", transport=httpx.MockTransport(handler))
+    await client.ping()
+    with pytest.raises(RuntimeError, match=r"(returned HTTP 403|HTTP 403\): Forbidden)") as exc:
+        await client.extract_zip(client.target_zip_name)
+    assert isinstance(exc.value, PhpHelperWebServerForbidden) is html_block
 
 
 @pytest.mark.asyncio
@@ -530,6 +547,8 @@ async def test_real_php_zip_create_and_batched_stream_extract(tmp_path, monkeypa
             extract_limits.append(limit)
             if len(extract_limits) == 1:
                 assert response["done"]
+                if isinstance(source_error, SourceZipWriteError):
+                    raise PhpHelperWebServerForbidden("Web server HTTP 403")
                 raise PhpHelperRetryableError("Lost the completed extraction response")
             return response
 
@@ -545,8 +564,12 @@ async def test_real_php_zip_create_and_batched_stream_extract(tmp_path, monkeypa
         monkeypatch.setattr(first_app, "_transfer_zip_archive", lose_batch_response)
         with pytest.raises(httpx.ReadTimeout, match="after staging"):
             await run_transfer(first_app, first_receiver)
-        assert extract_limits == [64, 32]
-        assert any("Retrying extraction of ZIP batch" in message for message in messages)
+        if isinstance(source_error, SourceZipWriteError):
+            assert extract_limits == [64, 64]
+            assert any("Retrying the same extraction request" in message for message in messages)
+        else:
+            assert extract_limits == [64, 32]
+            assert any("Retrying extraction of ZIP batch" in message for message in messages)
         await first_receiver.cleanup()
         assert not (dst_dir / first_receiver.filename).exists()
         assert (stage / "batch.0" / "index").is_file()

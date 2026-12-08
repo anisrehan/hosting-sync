@@ -18,6 +18,7 @@ from hostingsync.core.models import (
     DomainInfo,
     ForwarderInfo,
     FtpCredentials,
+    HostingPlan,
     MailboxInfo,
     ServerAuth,
 )
@@ -319,10 +320,13 @@ class PleskAdapter:
             # Prefer XML API first so resellers get all customer subscriptions cleanly
             ws_root = await self._xml_call(
                 client,
-                "<webspace><get><filter/><dataset><gen_info/></dataset></get></webspace>",
+                "<webspace><get><filter/><dataset><gen_info/><hosting/><subscriptions/></dataset></get></webspace>",
             )
             if ws_root is not None and ws_root.find("./webspace/get") is not None:
                 customers = await self._fetch_xml_customers(client)
+                plan_names = {}
+                if ws_root.find(".//subscriptions/subscription/plan/plan-guid") is not None:
+                    plan_names = {plan.guid: plan.name for plan in await self.list_plan_details() if plan.guid}
                 accounts: list[AccountSummary] = []
                 for res in ws_root.findall("./webspace/get/result"):
                     if res.findtext("status") != "ok":
@@ -335,16 +339,23 @@ class PleskAdapter:
                         continue
                     owner_id = (gi.findtext("owner-id") or "").strip()
                     owner_login, owner_email = customers.get(owner_id, ("", ""))
-                    status_val = (gi.findtext("status") or "0").strip()
+                    status_val = (gi.findtext("status") or "").strip()
+                    login = next(
+                        ((prop.findtext("value") or "").strip()
+                         for prop in res.findall("data/hosting/vrt_hst/property") if prop.findtext("name") == "ftp_login"),
+                        "",
+                    )
+                    plan_guids = res.findall("data/subscriptions/subscription/plan/plan-guid")
                     accounts.append(
                         AccountSummary(
                             username=owner_login or name,
+                            hosting_username=login,
                             primary_domain=name,
                             email=owner_email,
-                            plan="",
+                            plan=next((plan_names[g.text] for g in plan_guids if g.text in plan_names), ""),
                             ip=(gi.findtext("dns_ip_address") or "").strip(),
                             disk_used_mb=_parse_bytes_to_mb(gi.findtext("real_size")),
-                            suspended=status_val not in ("0", "active", ""),
+                            suspended=status_val.lower() not in ("0", "active") if status_val else None,
                         )
                     )
                 if accounts:
@@ -378,7 +389,7 @@ class PleskAdapter:
                             plan=str(dom.get("plan") or ""),
                             ip=ip_str,
                             disk_used_mb=None,
-                            suspended=str(dom.get("status") or "0") not in ("0", "active", ""),
+                            suspended=str(dom["status"]).lower() not in ("0", "active") if dom.get("status") is not None else None,
                         )
                     )
 
@@ -790,17 +801,29 @@ class PleskAdapter:
         raise RuntimeError(f"Plesk webspace '{account_id}' not found.")
 
     async def list_plans(self) -> list[str]:
+        return [plan.name for plan in await self.list_plan_details()]
+
+    async def list_plan_details(self) -> list[HostingPlan]:
         async with self._client() as client:
             root = await self._xml_call(
                 client, "<service-plan><get><filter/></get></service-plan>"
             )
-            plans: list[str] = []
+            plans: list[HostingPlan] = []
             if root is not None:
                 for res in root.findall("./service-plan/get/result"):
                     if res.findtext("status") == "ok":
                         pname = (res.findtext("name") or "").strip()
                         if pname:
-                            plans.append(pname)
+                            quota = next(
+                                (limit.findtext("value") for limit in res.findall("limits/limit")
+                                 if limit.findtext("name") == "disk_space"),
+                                None,
+                            )
+                            unlimited = (quota or "").strip() == "-1"
+                            plans.append(HostingPlan(
+                                name=pname, guid=(res.findtext("guid") or "").strip(),
+                                disk_quota_mb=None if unlimited else _parse_bytes_to_mb(quota), unlimited=unlimited,
+                            ))
             return plans
 
     async def get_server_ip(self) -> str:

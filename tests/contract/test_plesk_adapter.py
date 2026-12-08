@@ -38,9 +38,11 @@ def _make_plesk_transport(role: str = "admin", with_xml: bool = False):
                         '<hosting><vrt_hst>'
                         '<property><name>www_root</name><value>/var/www/vhosts/arpackages.com.pk/httpdocs</value></property>'
                         '<property><name>php_handler_id</name><value>plesk-php83-fpm</value></property>'
+                        '<property><name>ftp_login</name><value>site_login</value></property>'
                         '<property><name>ftp_quota</name><value>52428800</value></property>'
                         '<property><name>ftp_password</name><value>should_never_leak</value></property>'
-                        '</vrt_hst></hosting></data>'
+                        '</vrt_hst></hosting><subscriptions><subscription><plan><plan-guid>plan-guid-1</plan-guid>'
+                        '</plan></subscription></subscriptions></data>'
                         '</result></get></webspace></packet>'
                     ),
                 )
@@ -106,7 +108,9 @@ def _make_plesk_transport(role: str = "admin", with_xml: bool = False):
             if "<service-plan>" in body:
                 return httpx.Response(
                     200,
-                    text='<packet><service-plan><get><result><status>ok</status><name>Default Domain</name></result></get></service-plan></packet>',
+                    text=('<packet><service-plan><get><result><status>ok</status><name>Default Domain</name>'
+                          '<guid>plan-guid-1</guid><limits><limit><name>disk_space</name><value>1073741824</value>'
+                          '</limit></limits></result></get></service-plan></packet>'),
                 )
             if "<ip>" in body:
                 return httpx.Response(
@@ -353,6 +357,10 @@ async def test_plesk_write_methods():
     )
     adapter = PleskAdapter(auth, transport=_make_plesk_transport("reseller", with_xml=True))
     assert await adapter.list_plans() == ["Default Domain"]
+    assert (await adapter.list_plan_details())[0].disk_quota_mb == 1024
+    account = (await adapter.list_accounts())[0]
+    assert account.hosting_username == "site_login"
+    assert account.plan == "Default Domain"
     assert await adapter.get_server_ip() == "116.202.213.58"
     res = await adapter.create_account("newuser", "newsite.pk", "SecretPw1!", "Default Domain")
     assert res["created"] is True

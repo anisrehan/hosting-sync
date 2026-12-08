@@ -25,7 +25,7 @@ def _make_cpanel_transport(*, fail_uapi_mail: bool = False, reseller_privileges:
             return httpx.Response(200, json={"metadata": {"result": 1}, "data": {"privs": [{"all": 1}]}})
 
         if path.endswith("/json-api/listpkgs"):
-            return httpx.Response(200, json={"metadata": {"result": 1}, "data": {"pkg": [{"name": "Basic_500MB"}]}})
+            return httpx.Response(200, json={"metadata": {"result": 1}, "data": {"pkg": [{"name": "Basic_500MB", "QUOTA": "500"}]}})
 
         if path.endswith("/json-api/get_shared_ip"):
             return httpx.Response(200, json={"metadata": {"result": 1}, "data": {"ip": "192.0.2.10"}})
@@ -229,6 +229,7 @@ async def test_cpanel_reseller_privileges_and_write_methods():
     assert caps.can_read_dns is True
 
     assert await adapter.list_plans() == ["Basic_500MB"]
+    assert (await adapter.list_plan_details())[0].disk_quota_mb == 500
     assert await adapter.get_server_ip() == "192.0.2.10"
 
     res = await adapter.create_account("newacct", "newacct.pk", "Pw123!", "Basic_500MB")

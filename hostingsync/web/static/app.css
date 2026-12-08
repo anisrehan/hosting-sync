@@ -685,3 +685,53 @@ tbody tr:hover {
   background: #e2e8f0;
   color: #334155;
 }
+
+.migration-wizard {
+  max-width: 820px;
+}
+.migration-wizard fieldset {
+  margin-block: 0 1rem;
+  min-width: 0;
+}
+.migration-account-table {
+  max-height: 20rem;
+  overflow: auto;
+  margin-bottom: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.migration-account-table table {
+  min-width: 34rem;
+}
+.migration-account-table thead {
+  position: sticky;
+  top: 0;
+  background: var(--surface-alt);
+}
+.migration-account-table td {
+  vertical-align: middle;
+}
+.migration-account-table label {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  cursor: pointer;
+}
+.migration-account-table input[type="radio"] {
+  width: auto;
+  margin: 0;
+}
+.migration-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem 0.85rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+.migration-summary[hidden], .migration-summary [hidden] {
+  display: none;
+}
+.migration-wizard [data-warning="true"] {
+  color: var(--warning);
+}

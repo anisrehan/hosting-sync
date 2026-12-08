@@ -30,6 +30,10 @@ class PhpHelperBusyError(PhpHelperRetryableError):
     """The archive lock is held by another helper request."""
 
 
+class PhpHelperWebServerForbidden(RuntimeError):
+    """The web server returned an HTML 403 instead of a helper response."""
+
+
 class DatabaseAuthenticationError(RuntimeError):
     """MySQL rejected the helper's database credentials."""
 
@@ -1302,6 +1306,17 @@ class PhpHelperClient:
                     self._base_headers = extra_hdrs
                     return resp
                 detail = resp.text[:200]
+                if resp.status_code == 403 and (
+                    "text/html" in resp.headers.get("content-type", "").lower() or detail.lstrip().startswith("<")
+                ):
+                    failure = PhpHelperWebServerForbidden(
+                        f"The web server on {self.domain} returned HTTP 403 for PHP helper {action}. "
+                        "Check the destination web server or security logs for the rejected request."
+                    )
+                    if self._base_url:
+                        raise failure
+                    last_exc = failure
+                    continue
                 error_type = (
                     PhpHelperRetryableError
                     if action in ("zip_create", "zip_extract") and resp.status_code in (408, 429, 502, 503, 504)
@@ -1329,6 +1344,8 @@ class PhpHelperClient:
                     f"Helper {action} returned HTTP {resp.status_code}: {detail}"
                 )
         detail = self._format_last_exc(last_exc)
+        if isinstance(last_exc, PhpHelperWebServerForbidden):
+            raise last_exc
         error_type = PhpHelperRetryableError if isinstance(last_exc, httpx.TimeoutException) else RuntimeError
         raise error_type(f"Could not reach PHP helper on {self.domain} for {action}: {detail}") from last_exc
 

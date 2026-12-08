@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}hosting-sync{% endblock %}</title>
-  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/app.css?v={{ asset_revision }}">
 </head>
 <body>
   {% if current_user %}
@@ -33,6 +33,6 @@
     {% block content %}{% endblock %}
   </main>
 
-  <script src="/static/app.js" defer></script>
+  <script src="/static/app.js?v={{ asset_revision }}" defer></script>
 </body>
 </html>
