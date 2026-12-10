@@ -49,6 +49,11 @@ _ZIP_BATCH_MAX_ENTRIES = 20_000
 _ZIP_CREATE_BATCH_BYTES = 384 * 1024 * 1024
 _ZIP_EXTRACT_WINDOW = 64
 _ZIP_LARGE_EXTRACT_WINDOW = 1024
+_ZIP_EXTRACT_BUSY_WAIT = 300
+
+
+async def _pause(stop_ev: threading.Event, seconds: float) -> None:
+    await asyncio.to_thread(stop_ev.wait, seconds)
 
 
 def _format_exc(exc: Exception, secrets_list: list[Optional[str]]) -> str:
@@ -96,6 +101,7 @@ class MigrationOrchestrator:
         self._tasks: dict[int, asyncio.Task] = {}
         self._stops: dict[int, threading.Event] = {}
         self._subscribers: dict[int, list[asyncio.Queue]] = {}
+        self._pull_unavailable: set[int] = set()
 
     def subscribe(self, job_id: int) -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue()
@@ -656,6 +662,12 @@ class MigrationOrchestrator:
                             all_secrets.extend([src_pw, dst_pw])
 
                             src_host = creds.get("source_db_hosts", {}).get(db.name, "localhost")
+                            self._set_step(
+                                job_id,
+                                "transfer_databases",
+                                progress_pct=int(((idx - 1) / total_dbs) * 100),
+                                message=f"Dumping {db.name} on source ({idx}/{total_dbs})...",
+                            )
                             try:
                                 gz_sql = await src_helper.dump_db(db.name, src_u, src_pw, host=src_host)
                             except DatabaseAuthenticationError:
@@ -668,7 +680,20 @@ class MigrationOrchestrator:
                                 creds.setdefault("source_db_hosts", {})[db.name] = src_host
                                 self.store.save_migration_credentials(job_id, creds)
                                 self._log(job_id, "Recovered the source database password from its site config.", "transfer_databases")
-                            await dst_helper.import_db(dst_db, dst_u, dst_pw, gz_sql)
+                            if "progress_cb" in inspect.signature(dst_helper.import_db).parameters:
+                                def _imp_prog(done_b: int, total_b: int, _db: str = db.name, _idx: int = idx) -> None:
+                                    self._set_step(
+                                        job_id,
+                                        "transfer_databases",
+                                        progress_pct=int(((_idx - 1) + (done_b / total_b if total_b else 0)) / total_dbs * 100),
+                                        message=f"Importing {_db}: {done_b // 1048576:,} / {max(1, total_b // 1048576):,} MB ({_idx}/{total_dbs})",
+                                    )
+
+                                await dst_helper.import_db(
+                                    dst_db, dst_u, dst_pw, gz_sql, progress_cb=_imp_prog, stop_event=stop_ev
+                                )
+                            else:
+                                await dst_helper.import_db(dst_db, dst_u, dst_pw, gz_sql)
                             src_stats[db.name] = await src_helper.verify_db(db.name, src_u, src_pw, host=src_host)
                             dst_stats[dst_db] = await dst_helper.verify_db(dst_db, dst_u, dst_pw)
                             self._set_step(
@@ -1048,6 +1073,7 @@ class MigrationOrchestrator:
     ) -> Optional[dict]:
         src_ip = src_ip_hint or await src_adapter.get_server_ip()
         dst_ip = await dst_adapter.get_server_ip()
+        self._pull_unavailable.discard(job_id)
 
         if not hasattr(src_adapter, "write_webroot_file") and ftp_holder["src"] is None:
             ftp_holder["src"] = await src_adapter.create_temp_ftp(
@@ -1166,7 +1192,24 @@ class MigrationOrchestrator:
         if checkpoint:
             if checkpoint["published"]:
                 return await self._finish_zip_checkpoint(job_id, dst_helper, saved_batches, all_secrets)
-            target_state = await dst_helper.zip_checkpoint_status(checkpoint["target_archive"])
+            self._set_step(job_id, "transfer_files", progress_pct=12, message="Checking saved ZIP batches on target...")
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 90
+            while True:
+                if stop_ev.is_set():
+                    raise InterruptedError("Stopped")
+                try:
+                    target_state = await dst_helper.zip_checkpoint_status(checkpoint["target_archive"])
+                    break
+                except PhpHelperRetryableError as exc:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise RuntimeError(f"Target checkpoint check timed out. {_format_exc(exc, all_secrets)}") from exc
+                    message = ("Destination ZIP worker is busy" if isinstance(exc, PhpHelperBusyError)
+                               else "Destination checkpoint request timed out")
+                    self._set_step(job_id, "transfer_files", progress_pct=12,
+                                   message=f"{message}. Checking again in five seconds...")
+                    await asyncio.to_thread(stop_ev.wait, min(5, remaining))
             if target_state["published"]:
                 return await self._finish_zip_checkpoint(job_id, dst_helper, saved_batches, all_secrets)
             if checkpoint["source_archive"]:
@@ -1437,7 +1480,10 @@ class MigrationOrchestrator:
             last_progress = mapped
             self._set_step(job_id, "transfer_files", progress_pct=mapped, message=message)
 
-        if hasattr(dst_helper, "pull_zip") and hasattr(src_helper, "get_download_targets"):
+        pull_attempted = False
+        last_pull_error: Optional[Exception] = None
+        if job_id not in self._pull_unavailable and hasattr(dst_helper, "pull_zip") and hasattr(src_helper, "get_download_targets"):
+            pull_attempted = True
             progress(45, f"Transferring zip directly server-to-server ({zip_size} bytes, {zip_info['files']} files)...")
             pull_supports_slices = "offset" in inspect.signature(dst_helper.pull_zip).parameters
             for pull_url, pull_tok, pull_host in src_helper.get_download_targets():
@@ -1467,8 +1513,8 @@ class MigrationOrchestrator:
                                 break
                             except InterruptedError:
                                 raise
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                last_pull_error = exc
                         if not slice_ok:
                             break
                         offset += slice_len
@@ -1481,7 +1527,8 @@ class MigrationOrchestrator:
                         await dst_helper.pull_zip(pull_url, pull_tok, remote_zip_name, host_header=pull_host)
                     except InterruptedError:
                         raise
-                    except Exception:
+                    except Exception as exc:
+                        last_pull_error = exc
                         continue
 
                 if stop_ev.is_set():
@@ -1494,6 +1541,7 @@ class MigrationOrchestrator:
                     except InterruptedError:
                         raise
                     except Exception as exc:
+                        last_pull_error = exc
                         self._log(
                             job_id,
                             f"Direct server-to-server zip verification failed: {_format_exc(exc, all_secrets)}",
@@ -1510,6 +1558,16 @@ class MigrationOrchestrator:
                     secrets_list=all_secrets,
                 )
                 break
+        if pull_attempted and not pulled:
+            self._pull_unavailable.add(job_id)
+            detail_msg = _format_exc(last_pull_error, all_secrets) if last_pull_error else "verification failed"
+            self._log(
+                job_id,
+                f"Direct server-to-server ZIP pull failed ({detail_msg}); using download/upload relay for the remaining batches.",
+                "transfer_files",
+                level="warning",
+                secrets_list=all_secrets,
+            )
 
         if not pulled:
             progress(45, f"Downloading zip archive ({zip_size} bytes, {zip_info['files']} files)...")
@@ -1571,8 +1629,11 @@ class MigrationOrchestrator:
                 max(_ZIP_EXTRACT_WINDOW, min(zip_info["files"], _ZIP_LARGE_EXTRACT_WINDOW))
                 if stage_batch is not None else 1000
             )
+            initial_limit = batch_limit
             extract_retries = 0
-            retried_forbidden = False
+            partial_bytes = 0
+            busy_until = None
+            forbidden_retries = 0
             has_exp_size = "expected_size" in extract_params
             while True:
                 if stop_ev.is_set():
@@ -1588,46 +1649,83 @@ class MigrationOrchestrator:
                     ext_kwargs["batch"] = stage_batch
                 try:
                     batch = await dst_helper.extract_zip(remote_zip_name, **ext_kwargs)
+                except PhpHelperBusyError as exc:
+                    if stage_batch is None:
+                        raise
+                    now = asyncio.get_running_loop().time()
+                    context = f"ZIP batch {stage_batch + 1}, entry {start_idx + 1:,}"
+                    if busy_until is None:
+                        busy_until = now + _ZIP_EXTRACT_BUSY_WAIT
+                        self._log(job_id, f"{context}. Waiting for the previous PHP request to release the archive.",
+                                  "transfer_files", level="warning", secrets_list=all_secrets)
+                        progress(85, "Waiting for the destination PHP worker to release the archive...")
+                    if now >= busy_until:
+                        raise RuntimeError(f"{context}. The destination archive remained locked for "
+                                           f"{_ZIP_EXTRACT_BUSY_WAIT} seconds.") from exc
+                    await _pause(stop_ev, min(5, busy_until - now))
+                    continue
                 except PhpHelperWebServerForbidden as exc:
                     if stage_batch is None:
                         raise
                     context = f"ZIP batch {stage_batch + 1}, entry {start_idx + 1:,}"
-                    if retried_forbidden:
+                    forbidden_retries += 1
+                    if forbidden_retries > 3:
                         raise RuntimeError(f"{context}. {exc}") from exc
-                    retried_forbidden = True
-                    self._log(
-                        job_id, f"{context}. Retrying the same extraction request after a web server 403.",
-                        "transfer_files", level="warning", secrets_list=all_secrets,
-                    )
-                    await asyncio.to_thread(stop_ev.wait, 5)
-                    continue
-                except PhpHelperRetryableError as exc:
-                    if stage_batch is None or extract_retries >= 4:
-                        raise
-                    batch_limit = max(1, batch_limit // 2)
+                    wait = [15, 30, 60][forbidden_retries - 1]
                     self._log(
                         job_id,
-                        f"Retrying extraction of ZIP batch {stage_batch + 1} at entry {start_idx + 1:,} "
-                        f"with up to {batch_limit:,} entries per request. {_format_exc(exc, all_secrets)}",
+                        f"{context}. Web server returned 403; retrying in {wait}s (attempt {forbidden_retries}/3).",
                         "transfer_files", level="warning", secrets_list=all_secrets,
                     )
-                    await asyncio.to_thread(stop_ev.wait, 2 ** extract_retries)
+                    await _pause(stop_ev, wait)
+                    continue
+                except PhpHelperRetryableError as exc:
+                    if stage_batch is None or extract_retries >= 8:
+                        raise
+                    status = getattr(exc, "status_code", None)
+                    if status in (429, 502, 503):
+                        wait = min(60, 5 * (2 ** extract_retries))
+                        self._log(
+                            job_id,
+                            f"Destination returned HTTP {status} while extracting ZIP batch {stage_batch + 1} "
+                            f"at entry {start_idx + 1:,}; waiting {wait}s. {_format_exc(exc, all_secrets)}",
+                            "transfer_files", level="warning", secrets_list=all_secrets,
+                        )
+                    else:
+                        batch_limit = max(1, batch_limit // 2)
+                        wait = 2 ** extract_retries
+                        self._log(
+                            job_id,
+                            f"Retrying extraction of ZIP batch {stage_batch + 1} at entry {start_idx + 1:,} "
+                            f"with up to {batch_limit:,} entries per request. {_format_exc(exc, all_secrets)}",
+                            "transfer_files", level="warning", secrets_list=all_secrets,
+                        )
+                    await _pause(stop_ev, wait)
                     extract_retries += 1
                     continue
                 extract_retries = 0
+                forbidden_retries = 0
+                busy_until = None
+                batch_limit = min(initial_limit, batch_limit * 2)
                 dst_manifest.update(batch.get("manifest") or {})
                 if batch.get("errors"):
                     extract_errors.extend(str(e) for e in batch["errors"])
                 next_idx = int(batch.get("next_index") or 0)
                 total_entries = int(batch.get("total") or 0)
+                next_partial = int(batch.get("partial_bytes") or 0)
                 if total_entries > 0:
                     pct = 85 + int((next_idx / total_entries) * 14)
-                    progress(min(99, pct), f"Extracting archive: {next_idx}/{total_entries} entries...")
+                    if next_partial:
+                        progress(min(99, pct), f"Extracting entry {next_idx + 1}/{total_entries}: "
+                                 f"{next_partial / (1024 * 1024):,.1f} MiB staged...")
+                    else:
+                        progress(min(99, pct), f"Extracting archive: {next_idx}/{total_entries} entries...")
                 if batch.get("done", True):
                     break
-                if next_idx <= start_idx:
+                if next_idx < start_idx or (next_idx == start_idx and next_partial <= partial_bytes):
                     raise RuntimeError("Zip batch extraction did not advance.")
                 start_idx = next_idx
+                partial_bytes = next_partial
             if extract_errors:
                 self._log(
                     job_id,

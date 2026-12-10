@@ -1,14 +1,18 @@
-"""CLI entrypoint for hosting-sync (`probe` and `serve`)."""
+"""CLI entrypoint for hosting-sync (`probe`, `serve`, and `stop`)."""
 import argparse
 import asyncio
 import getpass
 import json
+import os
 from pathlib import Path
+import signal
 import sys
+import time
 from typing import Optional
 
 import uvicorn
 
+from hostingsync.core.crypto import get_data_dir
 from hostingsync.core.models import ServerAuth, SshConfig
 from hostingsync.panels.base import get_adapter
 
@@ -39,6 +43,8 @@ def _build_parser() -> argparse.ArgumentParser:
     serve_p.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1).")
     serve_p.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080).")
     serve_p.add_argument("--reload", action="store_true", help="Enable auto-reload for development.")
+
+    sub.add_parser("stop", help="Stop a running hosting-sync web server.")
 
     return parser
 
@@ -118,21 +124,117 @@ def _run_probe(args: argparse.Namespace) -> int:
     return 0 if caps.panel_reachable else 1
 
 
+def _pid_file() -> Path:
+    return get_data_dir() / "hosting-sync.pid"
+
+
+def _is_pid_running(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _find_serve_pids() -> list[int]:
+    pids: list[int] = []
+    pid_path = _pid_file()
+    if pid_path.is_file():
+        try:
+            pid = int(pid_path.read_text(encoding="utf-8").strip())
+            if pid != os.getpid() and _is_pid_running(pid):
+                pids.append(pid)
+        except ValueError:
+            pass
+
+    if not pids and Path("/proc").is_dir():
+        self_pid = os.getpid()
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid == self_pid:
+                continue
+            try:
+                raw = (entry / "cmdline").read_bytes()
+            except OSError:
+                continue
+            args = [a for a in raw.decode("utf-8", errors="ignore").split("\0") if a]
+            if not args:
+                continue
+            joined = " ".join(args)
+            if ("hosting-sync" in joined or "hostingsync.cli" in joined) and "serve" in args:
+                pids.append(pid)
+    return pids
+
+
+def _run_stop(timeout: float = 8.0) -> int:
+    pids = _find_serve_pids()
+    pid_path = _pid_file()
+    if not pids:
+        pid_path.unlink(missing_ok=True)
+        print("hosting-sync is not running.")
+        return 0
+
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError as exc:
+            print(f"Cannot stop hosting-sync (PID {pid}): {exc}", file=sys.stderr)
+            return 1
+
+    deadline = time.monotonic() + timeout
+    alive = [pid for pid in pids if _is_pid_running(pid)]
+    while alive and time.monotonic() < deadline:
+        time.sleep(0.1)
+        alive = [pid for pid in alive if _is_pid_running(pid)]
+
+    for pid in alive:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    pid_path.unlink(missing_ok=True)
+    pid_list = ", ".join(str(p) for p in pids)
+    print(f"Stopped hosting-sync (PID {pid_list}).")
+    return 0
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     if args.command == "probe":
         return _run_probe(args)
+    if args.command == "stop":
+        return _run_stop()
     if args.command == "serve":
-        uvicorn.run(
-            "hostingsync.web.app:create_app",
-            factory=True,
-            host=args.host,
-            port=args.port,
-            reload=args.reload,
-            # Open migration event streams should not hold a shutdown open indefinitely.
-            timeout_graceful_shutdown=5,
-        )
+        pid_path = _pid_file()
+        pid_path.parent.mkdir(parents=True, exist_ok=True)
+        my_pid = os.getpid()
+        pid_path.write_text(str(my_pid), encoding="utf-8")
+        try:
+            uvicorn.run(
+                "hostingsync.web.app:create_app",
+                factory=True,
+                host=args.host,
+                port=args.port,
+                reload=args.reload,
+                # Open migration event streams should not hold a shutdown open indefinitely.
+                timeout_graceful_shutdown=5,
+            )
+        finally:
+            try:
+                if pid_path.is_file() and pid_path.read_text(encoding="utf-8").strip() == str(my_pid):
+                    pid_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         return 0
     return 1
 

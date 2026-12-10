@@ -1,7 +1,9 @@
 """One-shot token-protected PHP helper for API-only zip/DB dump/import and target verification."""
+import asyncio
 import base64
 import gzip
 import hashlib
+import io
 from pathlib import Path
 import re
 import secrets
@@ -24,6 +26,8 @@ class SourceZipWriteError(RuntimeError):
 
 class PhpHelperRetryableError(RuntimeError):
     """A helper request timed out or the previous request is still running."""
+
+    status_code: Optional[int] = None
 
 
 class PhpHelperBusyError(PhpHelperRetryableError):
@@ -78,10 +82,17 @@ function hs_cleanup_unpack($stage) {
 }
 
 function hs_cleanup_zips() {
+    $t = substr(HS_TOKEN, 0, 16);
     $name = hs_bundle_name();
     foreach ([hs_zip_dir(), __DIR__] as $dir) {
         $p = $dir . DIRECTORY_SEPARATOR . $name;
         if (@is_file($p)) { @unlink($p); }
+    }
+    $dump = hs_zip_dir() . DIRECTORY_SEPARATOR . '_hs_dump_' . $t . '.sql.gz';
+    if (@is_file($dump)) { @unlink($dump); }
+    $import_base = __DIR__ . DIRECTORY_SEPARATOR . '_hs_import_' . $t;
+    foreach (['.sql.gz', '.sql', '.sql.part', '.progress', '.lock'] as $ext) {
+        if (@is_file($import_base . $ext)) { @unlink($import_base . $ext); }
     }
     $target = hs_target_zip_path();
     @unlink($target . '.part');
@@ -114,7 +125,8 @@ if (HS_STAGE_ID !== '' && (in_array($action, [
     // A request from an exited app process may still be unpacking on the host.
     $lock_path = __DIR__ . '/_hs_zip_staging.lock';
     $stage_lock = is_link($lock_path) ? false : @fopen($lock_path, 'c');
-    $lock_mode = in_array($action, ['zip_create', 'zip_extract', 'cleanup'], true) ? LOCK_EX | LOCK_NB : LOCK_EX;
+    $lock_mode = in_array($action, ['zip_create', 'zip_extract', 'zip_checkpoint_status', 'cleanup'], true)
+        ? LOCK_EX | LOCK_NB : LOCK_EX;
     if (!$stage_lock || !@flock($stage_lock, $lock_mode, $would_block)) {
         $busy = !empty($would_block);
         http_response_code($busy ? 409 : 500);
@@ -524,6 +536,46 @@ function hs_publish_entries($entries, $stage, $base, $checkpoint = false) {
 
 class HsZipWriteError extends RuntimeException {}
 
+function hs_extract_large_entry($zip, $entry, $temp, $size, $deadline) {
+    $block_size = 4 * 1024 * 1024;
+    if (is_link($temp)) throw new HsZipWriteError('Invalid partial archive entry: ' . $entry);
+    $offset = is_file($temp) ? @filesize($temp) : 0;
+    if ($offset === false || $offset > $size) throw new HsZipWriteError('Invalid partial archive size: ' . $entry);
+    if ($offset === $size) return $offset;
+
+    $in = $zip->getStream($entry);
+    if ($in === false) throw new RuntimeException('Cannot read archive entry: ' . $entry);
+    try {
+        // ZIP entry streams may be non-seekable. Discard the decompressed prefix
+        // without writing it again before resuming the partial file.
+        $remaining = $offset;
+        while ($remaining > 0) {
+            $data = fread($in, min($block_size, $remaining));
+            if ($data === false || $data === '') throw new RuntimeException('Cannot resume archive entry: ' . $entry);
+            $remaining -= strlen($data);
+        }
+        $out = @fopen($temp, $offset === 0 ? 'wb' : 'ab');
+        if ($out === false) throw new HsZipWriteError('Cannot stage archive entry: ' . $entry);
+        $written = 0;
+        try {
+            $limit = $size - $offset;
+            while ($written < $limit && ($written === 0 || microtime(true) < $deadline)) {
+                $length = min($block_size, $limit - $written);
+                if (@stream_copy_to_stream($in, $out, $length) !== $length) {
+                    throw new HsZipWriteError('Incomplete write while unpacking: ' . $entry);
+                }
+                $written += $length;
+            }
+        } finally {
+            $closed = fclose($out);
+        }
+        if (!$closed) throw new HsZipWriteError('Cannot close staged archive entry: ' . $entry);
+        return $offset + $written;
+    } finally {
+        fclose($in);
+    }
+}
+
 function hs_batch_receipt($dir) {
     if (!is_dir($dir) || is_link($dir) || is_link($dir . '/index')) return null;
     $raw = @file_get_contents($dir . '/index');
@@ -749,6 +801,7 @@ if ($action === 'zip_extract' || $action === 'zip_verify') {
     $end = ($limit > 0) ? min($num, $start + $limit) : $num;
     $manifest = [];
     $extracted_count = 0;
+    $partial_bytes = 0;
     try {
         if ($batch !== null && ((!is_dir($root_stage) && !@mkdir($root_stage, 0700)) || is_link($root_stage))) {
             throw new HsZipWriteError('Cannot create migration staging directory');
@@ -761,7 +814,7 @@ if ($action === 'zip_extract' || $action === 'zip_verify') {
         if ($resumable && !$known_archive && @file_put_contents($stage . '/archive', $archive_id) !== strlen($archive_id)) {
             throw new HsZipWriteError('Cannot record archive extraction state');
         }
-        $deadline = microtime(true) + 8;
+        $deadline = microtime(true) + 20;
         for ($i = $start; $i < $end; $i++) {
             if ($resumable && $i > $start && microtime(true) >= $deadline) break;
             $entry = $zip->getNameIndex($i);
@@ -777,6 +830,16 @@ if ($action === 'zip_extract' || $action === 'zip_verify') {
                 continue;
             }
             $temp = $resumable ? $file . '.part' : $file;
+            if ($resumable && $stat['size'] > 32 * 1024 * 1024) {
+                $written = hs_extract_large_entry($zip, $entry, $temp, $stat['size'], $deadline);
+                if ($written < $stat['size']) {
+                    $partial_bytes = $written;
+                    break;
+                }
+                if (!@rename($temp, $file)) throw new HsZipWriteError('Cannot finish archive entry: ' . $norm);
+                $manifest[$norm] = ['size' => $written];
+                continue;
+            }
             if ($resumable) @unlink($temp);
             $in = $zip->getStream($entry);
             if ($in === false) throw new RuntimeException('Cannot read archive entry: ' . $norm);
@@ -839,6 +902,7 @@ if ($action === 'zip_extract' || $action === 'zip_verify') {
         'files' => count($manifest),
         'extracted' => $extracted_count,
         'next_index' => $end,
+        'partial_bytes' => $partial_bytes,
         'total' => $num,
         'done' => $done,
         'manifest' => (object)$manifest,
@@ -1039,6 +1103,196 @@ if ($action === 'zip_upload_chunk') {
     exit;
 }
 
+if ($action === 'db_upload_chunk') {
+    header('Content-Type: application/json');
+    $offset_raw = isset($_GET['offset']) ? (string)$_GET['offset'] : '0';
+    if (!ctype_digit($offset_raw)) {
+        http_response_code(400);
+        echo json_encode(['ok' => false, 'error' => 'Invalid offset']);
+        exit;
+    }
+    $offset = (int)$offset_raw;
+    $chunk = file_get_contents('php://input');
+    if ($chunk === false) {
+        http_response_code(400);
+        echo json_encode(['ok' => false, 'error' => 'Failed to read chunk']);
+        exit;
+    }
+    $length = strlen($chunk);
+    if (isset($_SERVER['CONTENT_LENGTH']) && $length !== (int)$_SERVER['CONTENT_LENGTH']) {
+        http_response_code(400);
+        echo json_encode(['ok' => false, 'error' => 'Incomplete db chunk body']);
+        exit;
+    }
+    $dest = __DIR__ . DIRECTORY_SEPARATOR . '_hs_import_' . substr(HS_TOKEN, 0, 16) . '.sql.gz';
+    $mode = ($offset === 0) ? 'wb' : 'c+b';
+    $fh = @fopen($dest, $mode);
+    if (!$fh) {
+        http_response_code(500);
+        echo json_encode(['ok' => false, 'error' => 'Cannot open db chunk destination']);
+        exit;
+    }
+    if ($offset > 0 && $offset > (fstat($fh)['size'] ?? 0)) {
+        fclose($fh);
+        http_response_code(409);
+        echo json_encode(['ok' => false, 'error' => 'DB chunk offset exceeds saved size']);
+        exit;
+    }
+    if ($offset > 0 && fseek($fh, $offset) !== 0) {
+        fclose($fh);
+        http_response_code(500);
+        echo json_encode(['ok' => false, 'error' => 'Failed to seek db destination']);
+        exit;
+    }
+    $written = @fwrite($fh, $chunk);
+    @ftruncate($fh, $offset + $length);
+    $closed = fclose($fh);
+    $sz = @is_file($dest) ? (int)@filesize($dest) : 0;
+    if (!$closed || $written !== $length || $sz !== $offset + $length) {
+        http_response_code(500);
+        echo json_encode([
+            'ok' => false,
+            'error' => 'Incomplete db chunk write',
+            'written' => $written,
+            'size' => $sz,
+        ]);
+        exit;
+    }
+    echo json_encode(['ok' => true, 'written' => $written, 'size' => $sz]);
+    exit;
+}
+
+if ($action === 'db_import_step') {
+    header('Content-Type: application/json');
+    $t = substr(HS_TOKEN, 0, 16);
+    $base = __DIR__ . DIRECTORY_SEPARATOR . '_hs_import_' . $t;
+    $lock_path = $base . '.lock';
+    $imp_lock = is_link($lock_path) ? false : @fopen($lock_path, 'c');
+    if (!$imp_lock || !@flock($imp_lock, LOCK_EX | LOCK_NB, $would_block)) {
+        $busy = !empty($would_block);
+        http_response_code($busy ? 409 : 500);
+        echo json_encode([
+            'ok' => false,
+            'code' => $busy ? 'archive_busy' : 'import_lock_failed',
+            'error' => $busy ? 'The previous import request is still running' : 'Cannot lock import staging',
+        ]);
+        exit;
+    }
+    $mysqli = hs_db_connect();
+    $mysqli->query('SET FOREIGN_KEY_CHECKS=0');
+    $mysqli->query("SET SQL_MODE='NO_AUTO_VALUE_ON_ZERO'");
+    $mysqli->query('SET NAMES utf8mb4');
+
+    $gz_path = $base . '.sql.gz';
+    $sql_path = $base . '.sql';
+    $part_path = $base . '.sql.part';
+    $progress_path = $base . '.progress';
+
+    if (isset($_POST['reset']) && $_POST['reset'] === '1') {
+        @unlink($sql_path);
+        @unlink($part_path);
+        @unlink($progress_path);
+    }
+
+    if (!is_file($sql_path)) {
+        if (!is_file($gz_path)) {
+            http_response_code(500);
+            echo json_encode(['ok' => false, 'error' => 'Uploaded database dump not found']);
+            exit;
+        }
+        $gz = @gzopen($gz_path, 'rb');
+        $out = @fopen($part_path, 'wb');
+        if (!$gz || !$out) {
+            if ($gz) @gzclose($gz);
+            if ($out) @fclose($out);
+            @unlink($part_path);
+            http_response_code(500);
+            echo json_encode(['ok' => false, 'error' => 'Cannot decompress uploaded database dump']);
+            exit;
+        }
+        $decomp_ok = true;
+        while (!gzeof($gz)) {
+            $buf = @gzread($gz, 1048576);
+            if ($buf === false) {
+                $decomp_ok = false;
+                break;
+            }
+            if ($buf !== '' && @fwrite($out, $buf) !== strlen($buf)) {
+                $decomp_ok = false;
+                break;
+            }
+        }
+        $gz_closed = @gzclose($gz);
+        $out_closed = @fclose($out);
+        if (!$decomp_ok || !$gz_closed || !$out_closed || !@rename($part_path, $sql_path)) {
+            @unlink($part_path);
+            http_response_code(500);
+            echo json_encode(['ok' => false, 'error' => 'Failed to write decompressed database dump']);
+            exit;
+        }
+        @unlink($gz_path);
+    }
+
+    $offset = is_file($progress_path) ? (int)@file_get_contents($progress_path) : 0;
+    $fh = @fopen($sql_path, 'rb');
+    if (!$fh || ($offset > 0 && fseek($fh, $offset) !== 0)) {
+        if ($fh) fclose($fh);
+        http_response_code(500);
+        echo json_encode(['ok' => false, 'error' => 'Cannot open decompressed database dump']);
+        exit;
+    }
+
+    $deadline = microtime(true) + 20;
+    $stmt = '';
+    $eof = false;
+    for (;;) {
+        if ($stmt === '' && microtime(true) >= $deadline) {
+            break;
+        }
+        $line = fgets($fh);
+        if ($line === false) {
+            $eof = true;
+            break;
+        }
+        if ($stmt === '') {
+            $trimmed = ltrim($line);
+            if ($trimmed === '' || strpos($trimmed, '--') === 0) {
+                $offset = ftell($fh);
+                continue;
+            }
+        }
+        $stmt .= $line;
+        if (substr(rtrim($line), -1) !== ';') {
+            continue;
+        }
+        if (!$mysqli->query($stmt)) {
+            $err = $mysqli->error . ' near: ' . substr($stmt, 0, 200);
+            fclose($fh);
+            http_response_code(500);
+            echo json_encode(['ok' => false, 'error' => $err]);
+            exit;
+        }
+        $stmt = '';
+        $offset = ftell($fh);
+        @file_put_contents($progress_path, (string)$offset);
+    }
+
+    $total = (int)(@filesize($sql_path) ?: 0);
+    fclose($fh);
+    if ($eof && trim($stmt) !== '') {
+        http_response_code(500);
+        echo json_encode(['ok' => false, 'error' => 'Truncated SQL statement at end of dump']);
+        exit;
+    }
+    $done = $eof && trim($stmt) === '';
+    if ($done) {
+        @unlink($sql_path);
+        @unlink($progress_path);
+    }
+    echo json_encode(['ok' => true, 'offset' => $offset, 'total' => $total, 'done' => $done]);
+    exit;
+}
+
 if ($action === 'verify_files') {
     header('Content-Type: application/json');
     $raw = file_get_contents('php://input');
@@ -1111,36 +1365,84 @@ if ($action === 'verify_db') {
 
 if ($action === 'dump') {
     $mysqli = hs_db_connect();
-    $sql = "SET FOREIGN_KEY_CHECKS=0;\nSET SQL_MODE='NO_AUTO_VALUE_ON_ZERO';\n\n";
-    $res = $mysqli->query('SHOW FULL TABLES WHERE Table_type = "BASE TABLE"');
-    $tables = [];
-    if ($res) {
-        while ($row = $res->fetch_row()) { $tables[] = $row[0]; }
+    $path = hs_zip_dir() . DIRECTORY_SEPARATOR . '_hs_dump_' . substr(HS_TOKEN, 0, 16) . '.sql.gz';
+    @unlink($path);
+    $gz = function_exists('gzopen') ? @gzopen($path, 'wb6') : false;
+    if (!$gz) {
+        http_response_code(500);
+        header('Content-Type: application/json');
+        echo json_encode(['ok' => false, 'error' => 'Cannot create database dump file']);
+        exit;
     }
-    foreach ($tables as $tbl) {
-        $esc = '`' . str_replace('`', '``', $tbl) . '`';
-        $sql .= "DROP TABLE IF EXISTS $esc;\n";
-        $cr = $mysqli->query("SHOW CREATE TABLE $esc");
-        if ($cr && ($crow = $cr->fetch_row())) {
-            $sql .= $crow[1] . ";\n\n";
+    $write_gz = function ($data) use ($gz) {
+        if ($data === '') return;
+        $written = @gzwrite($gz, $data);
+        if ($written === false || $written === 0) {
+            throw new RuntimeException('Cannot write database dump (disk full?)');
         }
-        $rows = $mysqli->query("SELECT * FROM $esc");
-        if ($rows && $rows->num_rows > 0) {
+    };
+    try {
+        $write_gz("SET FOREIGN_KEY_CHECKS=0;\nSET SQL_MODE='NO_AUTO_VALUE_ON_ZERO';\n\n");
+        $res = $mysqli->query('SHOW FULL TABLES WHERE Table_type = "BASE TABLE"');
+        $tables = [];
+        if ($res) {
+            while ($row = $res->fetch_row()) { $tables[] = $row[0]; }
+            $res->free();
+        }
+        foreach ($tables as $tbl) {
+            $esc = '`' . str_replace('`', '``', $tbl) . '`';
+            $write_gz("DROP TABLE IF EXISTS $esc;\n");
+            $cr = $mysqli->query("SHOW CREATE TABLE $esc");
+            if ($cr && ($crow = $cr->fetch_row())) {
+                $write_gz($crow[1] . ";\n\n");
+                $cr->free();
+            }
+            $rows = $mysqli->query("SELECT * FROM $esc", MYSQLI_USE_RESULT);
+            if (!$rows) {
+                throw new RuntimeException('Cannot read table ' . $tbl . ': ' . $mysqli->error);
+            }
+            $buf = '';
             while ($r = $rows->fetch_row()) {
                 $vals = [];
                 foreach ($r as $v) {
                     if ($v === null) $vals[] = 'NULL';
                     else $vals[] = "'" . $mysqli->real_escape_string($v) . "'";
                 }
-                $sql .= "INSERT INTO $esc VALUES (" . implode(',', $vals) . ");\n";
+                $tuple = '(' . implode(',', $vals) . ')';
+                if ($buf !== '' && strlen($buf) + 1 + strlen($tuple) > 524288) {
+                    $write_gz("INSERT INTO $esc VALUES " . $buf . ";\n");
+                    $buf = $tuple;
+                } else {
+                    $buf = ($buf === '') ? $tuple : ($buf . ',' . $tuple);
+                }
             }
-            $sql .= "\n";
+            $rows->free();
+            if ($mysqli->errno) {
+                throw new RuntimeException('Cannot read table ' . $tbl . ': ' . $mysqli->error);
+            }
+            if ($buf !== '') {
+                $write_gz("INSERT INTO $esc VALUES " . $buf . ";\n\n");
+            }
         }
+        $write_gz("SET FOREIGN_KEY_CHECKS=1;\n");
+        if (!@gzclose($gz)) {
+            $gz = null;
+            throw new RuntimeException('Cannot finish database dump file');
+        }
+        $gz = null;
+    } catch (Throwable $error) {
+        if ($gz) @gzclose($gz);
+        @unlink($path);
+        http_response_code(500);
+        header('Content-Type: application/json');
+        echo json_encode(['ok' => false, 'error' => $error->getMessage()]);
+        exit;
     }
-    $sql .= "SET FOREIGN_KEY_CHECKS=1;\n";
-    $gz = function_exists('gzencode') ? gzencode($sql, 6) : $sql;
+    while (ob_get_level()) { ob_end_clean(); }
     header('Content-Type: application/octet-stream');
-    echo $gz;
+    header('Content-Length: ' . (int)@filesize($path));
+    readfile($path);
+    @unlink($path);
     exit;
 }
 
@@ -1187,7 +1489,7 @@ echo json_encode(['ok' => false, 'error' => 'Unknown action']);
 '''
 
 
-def render_php_helper(token: str, ttl_seconds: int = 3600, *, stage_id: str = "") -> str:
+def render_php_helper(token: str, ttl_seconds: int = 6 * 3600, *, stage_id: str = "") -> str:
     """Render a short-lived, token-guarded PHP helper script."""
     if stage_id and not re.fullmatch(r"[a-f0-9]{32}", stage_id):
         raise ValueError("Invalid archive stage ID.")
@@ -1282,9 +1584,11 @@ class PhpHelperClient:
         method: str,
         action: str,
         *,
+        params: Optional[dict] = None,
         data: Optional[dict] = None,
         files: Optional[dict] = None,
         json_body: Optional[dict] = None,
+        content: Optional[bytes] = None,
         read_timeout: Optional[float] = None,
     ) -> httpx.Response:
         candidates = self._candidates()
@@ -1297,13 +1601,20 @@ class PhpHelperClient:
         ) as client:
             for url, extra_hdrs in candidates:
                 headers = {"X-HS-Token": self.token, **extra_hdrs}
+                if content is not None:
+                    headers["Content-Type"] = "application/octet-stream"
                 req_kwargs: dict = {
-                    "params": {"action": action},
+                    "params": {"action": action, **(params or {})},
                     "headers": headers,
-                    "data": data,
-                    "files": files,
-                    "json": json_body,
                 }
+                if data is not None:
+                    req_kwargs["data"] = data
+                if files is not None:
+                    req_kwargs["files"] = files
+                if json_body is not None:
+                    req_kwargs["json"] = json_body
+                if content is not None:
+                    req_kwargs["content"] = content
                 if url.startswith("https://") and "Host" in extra_hdrs:
                     req_kwargs["extensions"] = {"sni_hostname": self.domain}
                 try:
@@ -1331,7 +1642,8 @@ class PhpHelperClient:
                     continue
                 error_type = (
                     PhpHelperRetryableError
-                    if action in ("zip_create", "zip_extract") and resp.status_code in (408, 429, 502, 503, 504)
+                    if action in ("zip_create", "zip_extract", "db_upload_chunk", "db_import_step")
+                    and resp.status_code in (408, 429, 502, 503, 504)
                     else RuntimeError
                 )
                 try:
@@ -1349,9 +1661,12 @@ class PhpHelperClient:
                 except Exception:
                     pass
                 if error_type is not RuntimeError or self._base_url:
-                    raise error_type(
+                    exc_obj = error_type(
                         f"PHP helper {action} failed on {self.domain} (HTTP {resp.status_code}): {detail}"
                     )
+                    if isinstance(exc_obj, PhpHelperRetryableError):
+                        exc_obj.status_code = resp.status_code
+                    raise exc_obj
                 last_exc = RuntimeError(
                     f"Helper {action} returned HTTP {resp.status_code}: {detail}"
                 )
@@ -1381,7 +1696,9 @@ class PhpHelperClient:
         await self._request("POST", "zip_publish", json_body=payload)
 
     async def zip_checkpoint_status(self, archive: str = "") -> dict:
-        return (await self._request("POST", "zip_checkpoint_status", json_body={"archive": archive})).json()
+        return (await self._request(
+            "POST", "zip_checkpoint_status", json_body={"archive": archive}, read_timeout=30.0,
+        )).json()
 
     async def discard_zip_batches(self, batch_ids: list[int]) -> None:
         await self._request("POST", "zip_checkpoint_discard", json_body={"batch_ids": batch_ids})
@@ -1580,6 +1897,7 @@ class PhpHelperClient:
             "files": int(payload.get("files") or 0),
             "extracted": int(payload.get("extracted") or 0),
             "next_index": int(payload.get("next_index") or 0),
+            "partial_bytes": int(payload.get("partial_bytes") or 0),
             "total": int(payload.get("total") or 0),
             "done": bool(payload.get("done", True)),
             "manifest": payload.get("manifest") or {},
@@ -1731,18 +2049,102 @@ class PhpHelperClient:
     async def dump_db(self, db: str, user: str, password: str, host: str = "localhost") -> bytes:
         resp = await self._database_request("dump", db, user, password, host)
         raw = resp.content
-        if not raw.startswith(b"\x1f\x8b"):
-            return gzip.compress(raw)
-        return raw
+        data = raw if raw.startswith(b"\x1f\x8b") else gzip.compress(raw)
+        with gzip.GzipFile(fileobj=io.BytesIO(data)) as gzf:
+            if gzf.read(1) == b"":
+                raise RuntimeError(f"Source database dump for {db} on {self.domain} was empty.")
+        return data
 
     async def import_db(
-        self, db: str, user: str, password: str, gz_sql: bytes, host: str = "localhost"
+        self,
+        db: str,
+        user: str,
+        password: str,
+        gz_sql: bytes,
+        host: str = "localhost",
+        *,
+        progress_cb: Optional[Callable[[int, int], None]] = None,
+        stop_event: Optional[threading.Event] = None,
+        chunk_size: int = 1024 * 1024,
     ) -> dict:
-        resp = await self._database_request(
-            "import", db, user, password, host,
-            files={"sql": ("dump.sql.gz", gz_sql, "application/gzip")},
-        )
-        return resp.json()
+        if not gz_sql:
+            raise RuntimeError(f"Cannot import empty SQL dump into {db} on {self.domain}.")
+        if not self._base_url:
+            await self.ping()
+
+        for offset in range(0, len(gz_sql), chunk_size):
+            if stop_event and stop_event.is_set():
+                raise InterruptedError("Database import stopped by user.")
+            chunk = gz_sql[offset:offset + chunk_size]
+            for attempt in range(5):
+                try:
+                    resp = await self._request(
+                        "POST",
+                        "db_upload_chunk",
+                        params={"offset": str(offset)},
+                        content=chunk,
+                    )
+                    payload = resp.json()
+                    if payload.get("size") != offset + len(chunk):
+                        raise RuntimeError(
+                            f"DB upload chunk at {offset} size mismatch: "
+                            f"expected {offset + len(chunk)}, got {payload.get('size')}"
+                        )
+                    break
+                except (PhpHelperRetryableError, PhpHelperWebServerForbidden):
+                    if attempt >= 4:
+                        raise
+                    delay = min(30, 2 ** attempt)
+                    if stop_event:
+                        await asyncio.to_thread(stop_event.wait, delay)
+                    else:
+                        await asyncio.sleep(delay)
+
+        reset = True
+        offset = 0
+        failures = 0
+        while True:
+            if stop_event and stop_event.is_set():
+                raise InterruptedError("Database import stopped by user.")
+            try:
+                resp = await self._request(
+                    "POST",
+                    "db_import_step",
+                    data={
+                        "db": db,
+                        "user": user,
+                        "pass": password,
+                        "host": host,
+                        "reset": "1" if reset else "0",
+                    },
+                    read_timeout=90.0,
+                )
+            except (PhpHelperRetryableError, PhpHelperWebServerForbidden) as exc:
+                failures += 1
+                if failures > 8:
+                    raise RuntimeError(
+                        f"Database import into {db} stalled at byte {offset:,}: {exc}"
+                    ) from exc
+                reset = False
+                delay = min(60, 5 * (2 ** (failures - 1)))
+                if stop_event:
+                    await asyncio.to_thread(stop_event.wait, delay)
+                else:
+                    await asyncio.sleep(delay)
+                continue
+
+            p = resp.json()
+            reset = False
+            failures = 0
+            cur_offset = int(p.get("offset") or 0)
+            total = int(p.get("total") or 0)
+            if progress_cb:
+                progress_cb(cur_offset, total)
+            if p.get("done"):
+                return p
+            if cur_offset <= offset:
+                raise RuntimeError("Database import did not advance.")
+            offset = cur_offset
 
     async def verify_db(self, db: str, user: str, password: str, host: str = "localhost") -> dict:
         resp = await self._database_request("verify_db", db, user, password, host)

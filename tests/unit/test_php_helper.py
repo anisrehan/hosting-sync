@@ -1,4 +1,7 @@
 import base64
+import fcntl
+import gzip
+import hashlib
 import json
 import os
 import re
@@ -7,6 +10,7 @@ import socket
 import subprocess
 import threading
 import time
+from urllib.parse import parse_qs
 import httpx
 import pytest
 
@@ -14,7 +18,7 @@ from hostingsync.core.models import AccountDetail, AccountSummary, FtpCredential
 from hostingsync.core.orchestrator import MigrationOrchestrator
 from hostingsync.core.state import StateStore
 from hostingsync.transport.php_helper import (
-    DatabaseAuthenticationError, PhpHelperClient, PhpHelperRetryableError, PhpHelperWebServerForbidden,
+    DatabaseAuthenticationError, PhpHelperBusyError, PhpHelperClient, PhpHelperRetryableError, PhpHelperWebServerForbidden,
     SourceZipWriteError, TargetZipWriteError, render_php_helper,
 )
 
@@ -536,6 +540,12 @@ async def test_real_php_zip_create_and_batched_stream_extract(tmp_path, monkeypa
             )
 
         first_receiver = deploy_target_helper()
+        await first_receiver.ping()
+        with (dst_dir / "_hs_zip_staging.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with pytest.raises(PhpHelperBusyError, match="409"):
+                await first_receiver.zip_checkpoint_status()
+        assert not (await first_receiver.zip_checkpoint_status())["published"]
         original_extract = first_receiver.extract_zip
         extract_limits = []
 
@@ -566,7 +576,7 @@ async def test_real_php_zip_create_and_batched_stream_extract(tmp_path, monkeypa
             await run_transfer(first_app, first_receiver)
         if isinstance(source_error, SourceZipWriteError):
             assert extract_limits == [64, 64]
-            assert any("Retrying the same extraction request" in message for message in messages)
+            assert any("Web server returned 403; retrying" in message for message in messages)
         else:
             assert extract_limits == [64, 32]
             assert any("Retrying extraction of ZIP batch" in message for message in messages)
@@ -644,6 +654,61 @@ async def test_real_php_zip_create_and_batched_stream_extract(tmp_path, monkeypa
         assert (dst_dir / "c.txt").read_bytes() == b"c" * 600
         assert (dst_dir / "d.txt").read_bytes() == b"d" * 600
 
+        if isinstance(source_error, SourceZipWriteError):
+            class ImmediateWait(threading.Event):
+                def wait(self, timeout=None):
+                    return self.is_set()
+
+            large_file = src_dir / "error.log"
+            size = 70 * 1024 * 1024
+            with large_file.open("wb") as log:
+                log.write(b"start")
+                log.seek(size - 3)
+                log.write(b"end")
+            file_step = next(step for step in store.get_steps(job_id) if step.step_name == "transfer_files")
+            baseline = file_step.details["pending_manifest"]
+            store.update_step(job_id, "transfer_files", status="done")
+            checkpoint = store.get_file_checkpoint(job_id, create=True)
+            stage_id = checkpoint["stage_id"]
+            receiver = deploy_target_helper()
+            original_extract = receiver.extract_zip
+            busy_limits = []
+            offsets = []
+            with (dst_dir / "_hs_zip_staging.lock").open("r") as lock:
+                async def extract_large(zip_name, *, start=0, limit=0, expected_sha256="", expected_size=0, batch=None):
+                    if not busy_limits:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    try:
+                        result = await original_extract(
+                            zip_name, start=start, limit=limit, expected_sha256=expected_sha256,
+                            expected_size=expected_size, batch=batch,
+                        )
+                    except PhpHelperBusyError:
+                        busy_limits.append(limit)
+                        if len(busy_limits) == 5:
+                            fcntl.flock(lock, fcntl.LOCK_UN)
+                        raise
+                    if result["partial_bytes"]:
+                        offsets.append(result["partial_bytes"])
+                        assert result["next_index"] == start == 0
+                        assert not (dst_dir / "error.log").exists()
+                    return result
+
+                monkeypatch.setattr(receiver, "extract_zip", extract_large)
+                await receiver.ping()
+                quota = QuotaAdapter(size * 3)
+                result = await MigrationOrchestrator(store)._transfer_zip_batches(
+                    job_id, src_helper, receiver, quota, quota, "source", "target", receiver.domain,
+                    {"src": None, "dst": None}, ImmediateWait(), [],
+                    checkpoint=checkpoint, previous_manifest=baseline,
+                )
+            await receiver.cleanup()
+            assert result["manifest"] == {"error.log": {"size": size}}
+            assert busy_limits == [64] * 5
+            assert len(offsets) >= 2 and offsets == sorted(set(offsets))
+            with large_file.open("rb") as source, (dst_dir / "error.log").open("rb") as target:
+                assert hashlib.file_digest(source, "sha256").digest() == hashlib.file_digest(target, "sha256").digest()
+
         # An interrupted batch leaves only attempt-owned staging, which cleanup removes.
         await dst_helper.upload_zip_chunked(conflict_zip, local_zip)
         first = await dst_helper.extract_zip(conflict_zip, limit=1, expected_sha256=created["zip_sha256"])
@@ -658,3 +723,82 @@ async def test_real_php_zip_create_and_batched_stream_extract(tmp_path, monkeypa
         for p in (src_proc, dst_proc):
             p.terminate()
             p.wait(timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_import_db_uploads_chunks_and_resumes_after_503(monkeypatch):
+    async def _noop_sleep(_delay):
+        return None
+
+    monkeypatch.setattr("hostingsync.transport.php_helper.asyncio.sleep", _noop_sleep)
+
+    uploaded_chunks: list[tuple[int, int]] = []
+    resets: list[str] = []
+    step_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal step_calls
+        action = request.url.params.get("action")
+        if action == "ping":
+            return httpx.Response(200, json={"ok": True, "has_mysqli": True})
+        if action == "db_upload_chunk":
+            offset = int(request.url.params["offset"])
+            size = len(request.content)
+            uploaded_chunks.append((offset, size))
+            return httpx.Response(200, json={"ok": True, "written": size, "size": offset + size})
+        if action == "db_import_step":
+            form = parse_qs(request.content.decode("utf-8"))
+            resets.append(form["reset"][0])
+            step_calls += 1
+            if step_calls == 1:
+                return httpx.Response(
+                    503,
+                    text="<html><body>503 Service Unavailable</body></html>",
+                    headers={"Content-Type": "text/html"},
+                )
+            if step_calls == 2:
+                return httpx.Response(200, json={"ok": True, "offset": 50, "total": 100, "done": False})
+            return httpx.Response(200, json={"ok": True, "offset": 100, "total": 100, "done": True})
+        return httpx.Response(404)
+
+    gz_sql = gzip.compress(os.urandom(2_500_000))
+    progress_calls: list[tuple[int, int]] = []
+    client = PhpHelperClient(None, domain="example.com", transport=httpx.MockTransport(handler))
+    res = await client.import_db(
+        "target_db",
+        "target_user",
+        "pw",
+        gz_sql,
+        progress_cb=lambda done, total: progress_calls.append((done, total)),
+    )
+
+    assert res["done"] is True
+    assert len(uploaded_chunks) >= 3
+    assert all(offset % 1048576 == 0 and 0 < size <= 1048576 for offset, size in uploaded_chunks)
+    assert resets == ["1", "0", "0"]
+    assert (100, 100) in progress_calls
+
+
+@pytest.mark.asyncio
+async def test_dump_db_rejects_empty_dump():
+    def handler(request: httpx.Request) -> httpx.Response:
+        action = request.url.params.get("action")
+        if action == "ping":
+            return httpx.Response(200, json={"ok": True, "has_mysqli": True})
+        if action == "dump":
+            return httpx.Response(200, content=gzip.compress(b""))
+        return httpx.Response(404)
+
+    client = PhpHelperClient(None, domain="example.com", transport=httpx.MockTransport(handler))
+    with pytest.raises(RuntimeError, match="empty"):
+        await client.dump_db("src_db", "src_user", "pw")
+
+
+def test_rendered_helper_is_valid_php(tmp_path):
+    php_bin = shutil.which("php")
+    if not php_bin:
+        pytest.skip("php binary not installed")
+    helper_file = tmp_path / "helper.php"
+    helper_file.write_text(render_php_helper("a" * 48), encoding="utf-8")
+    proc = subprocess.run([php_bin, "-l", str(helper_file)], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr or proc.stdout

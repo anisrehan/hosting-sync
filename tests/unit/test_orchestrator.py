@@ -1,4 +1,5 @@
 import asyncio
+import threading
 import pytest
 
 from hostingsync.core.models import (
@@ -15,7 +16,12 @@ from hostingsync.core.models import (
 )
 from hostingsync.core.orchestrator import MigrationOrchestrator
 from hostingsync.core.state import StateStore
-from hostingsync.transport.php_helper import DatabaseAuthenticationError, TargetZipWriteError
+from hostingsync.transport.php_helper import (
+    DatabaseAuthenticationError,
+    PhpHelperRetryableError,
+    PhpHelperWebServerForbidden,
+    TargetZipWriteError,
+)
 
 
 class MockMigrationAdapter:
@@ -1041,3 +1047,71 @@ async def test_orchestrator_sliced_zip_pull_and_expected_size(tmp_path, direct_z
     else:
         assert transfer_events == ["verify direct", "extract"]
         assert any("Direct server-to-server zip transfer completed" in msg for msg in messages)
+
+
+@pytest.mark.asyncio
+async def test_extract_loop_recovers_from_503_and_repeated_403(tmp_path, monkeypatch):
+    async def _noop_pause(_stop_ev, _seconds):
+        return None
+
+    monkeypatch.setattr("hostingsync.core.orchestrator._pause", _noop_pause)
+
+    store = StateStore(db_path=tmp_path / "orch_503_403.db")
+    src_id = store.create_server("Plesk", ServerAuth(panel_type="plesk", host="s7.example.com", port=8443, username="webcare", password="pw"))
+    dst_id = store.create_server("cPanel", ServerAuth(panel_type="cpanel", host="s75.example.com", port=2087, username="webcare", password="pw"))
+
+    orch = MigrationOrchestrator(store=store, adapter_factory=MockMigrationAdapter)
+    job_id = await orch.build_plan(src_id, dst_id, "arp.pk", "arp", "arp.pk", "Basic", "auto_generate")
+
+    class SrcHelper:
+        async def download_zip(self, dest, progress_cb=None, stop_event=None, *, expected_size=0, expected_sha256=""):
+            dest.write_bytes(b"zip!")
+            return 4
+
+    class DstHelper:
+        def __init__(self):
+            self.call_num = 0
+            self.first_limit = None
+
+        async def upload_zip_chunked(self, zip_name, local_path, progress_cb=None, stop_event=None):
+            return 4
+
+        async def extract_zip(self, zip_name, *, start=0, limit=0, expected_sha256="", expected_size=0, batch=None):
+            self.call_num += 1
+            if self.call_num == 1:
+                self.first_limit = limit
+                err = PhpHelperRetryableError("HTTP 503")
+                err.status_code = 503
+                raise err
+            if self.call_num == 2:
+                assert limit == self.first_limit
+                return {"files": 10, "extracted": 10, "next_index": 10, "total": 30, "done": False, "manifest": {}}
+            if self.call_num == 3:
+                raise PhpHelperWebServerForbidden("HTTP 403")
+            if self.call_num == 4:
+                return {"files": 10, "extracted": 10, "next_index": 20, "total": 30, "done": False, "manifest": {}}
+            if self.call_num == 5:
+                raise PhpHelperWebServerForbidden("HTTP 403")
+            return {
+                "files": 1,
+                "extracted": 10,
+                "next_index": 30,
+                "total": 30,
+                "done": True,
+                "manifest": {"a": {"size": 1}},
+            }
+
+    manifest = await orch._transfer_zip_archive(
+        job_id,
+        SrcHelper(),
+        DstHelper(),
+        None,
+        "",
+        "",
+        {"src": None, "dst": None},
+        {"files": 30, "zip_size": 4, "zip_sha256": "ab"},
+        threading.Event(),
+        [],
+        stage_batch=0,
+    )
+    assert manifest == {"a": {"size": 1}}
