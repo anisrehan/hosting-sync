@@ -419,7 +419,7 @@ class PleskAdapter:
         ws_root = await self._xml_call(
             client,
             f"<webspace><get><filter><name>{esc_id}</name></filter>"
-            "<dataset><gen_info/><hosting/></dataset></get></webspace>",
+            "<dataset><gen_info/><hosting/><disk_usage/></dataset></get></webspace>",
         )
         ws_res = None
         if ws_root is not None:
@@ -442,7 +442,7 @@ class PleskAdapter:
                         ws2 = await self._xml_call(
                             client,
                             f"<webspace><get><filter><owner-id>{xml_escape(cid)}</owner-id></filter>"
-                            "<dataset><gen_info/><hosting/></dataset></get></webspace>",
+                            "<dataset><gen_info/><hosting/><disk_usage/></dataset></get></webspace>",
                         )
                         if ws2 is not None:
                             for r in ws2.findall("./webspace/get/result"):
@@ -531,6 +531,7 @@ class PleskAdapter:
                                 if ulogin:
                                     db_users.append(DatabaseUser(username=ulogin, privileges=["ALL"]))
                 databases.append(DatabaseInfo(name=db_name, users=db_users))
+        self._apply_database_usage(databases, ws_res)
 
         mailboxes: list[MailboxInfo] = []
         forwarders: list[ForwarderInfo] = []
@@ -597,6 +598,15 @@ class PleskAdapter:
             dns_records=dns_records,
             notes=notes,
         )
+
+    @staticmethod
+    def _apply_database_usage(databases: list[DatabaseInfo], webspace: Optional[ET.Element]) -> None:
+        # The XML API reports subscription-wide usage. Only a zero total is
+        # informative for an individual database without its own size.
+        if webspace is not None and webspace.findtext("data/disk_usage/dbases") == "0":
+            for db in databases:
+                if not db.users and db.size_bytes is None:
+                    db.size_bytes = 0
 
     async def describe_account(self, identifier: str) -> AccountDetail:
         async with self._client() as client:
@@ -693,10 +703,21 @@ class PleskAdapter:
                             DatabaseInfo(
                                 name=dbname,
                                 users=users_by_db.get(db_item.get("id"), []),
+                                size_bytes=int(db_item["size_bytes"]) if str(db_item.get("size_bytes")).isdigit() else None,
+                                table_count=int(db_item["table_count"]) if str(db_item.get("table_count")).isdigit() else None,
                             )
                         )
             except Exception as exc:
                 notes.append(f"Databases unavailable: {exc}")
+
+            if any(not db.users and db.size_bytes is None and db.table_count is None for db in databases):
+                usage = await self._xml_call(
+                    client,
+                    f"<webspace><get><filter><name>{xml_escape(name)}</name></filter>"
+                    "<dataset><disk_usage/></dataset></get></webspace>",
+                )
+                if usage is not None:
+                    self._apply_database_usage(databases, usage.find("./webspace/get/result"))
 
             mailboxes: list[MailboxInfo] = []
             if "mail" in cli_cmds:

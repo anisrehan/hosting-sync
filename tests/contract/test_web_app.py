@@ -322,3 +322,35 @@ def test_web_app_migration_plan_and_runner(tmp_path, monkeypatch):
     run_html = client.get("/migrations/1").text
     assert "Retry will resume from the verified ZIP batches." in run_html
     assert "Retry via FTPS" not in run_html
+
+    store.update_step(1, "transfer_files", status="done", details={
+        "initial_manifest": {"index.php": {"size": 10}},
+        "src_manifest": {"index.php": {"size": 12}},
+    })
+    manifest = client.get("/api/migrations/1/file-manifest.json")
+    assert manifest.json() == {
+        "initial": {"index.php": {"size": 10}},
+        "latest_successful": {"index.php": {"size": 12}},
+    }
+
+    store.save_migration_credentials(1, {"waiting_for": {"type": "db", "items": ["wc_u"]}})
+    store.update_migration_job_status(1, "waiting_input")
+    run_html = client.get("/migrations/1").text
+    assert "Skip wc_db" in run_html
+    assert "Continue with available passwords" in run_html
+    result = client.post("/migrations/1/credentials", data={
+        "csrf_token": _extract_csrf(run_html), "skip_db": "wc_db", "resume": "1",
+    }, follow_redirects=False)
+    assert result.status_code == 303
+    assert store.get_migration_job(1).credentials_map["skip_databases"] == ["wc_db"]
+
+    creds = store.get_migration_job(1).credentials_map
+    creds["waiting_for"] = {"type": "mailbox", "items": ["rehan@webcare.pk"]}
+    store.save_migration_credentials(1, creds)
+    run_html = client.get("/migrations/1").text
+    assert "Skip rehan@webcare.pk" in run_html
+    result = client.post("/migrations/1/credentials", data={
+        "csrf_token": _extract_csrf(run_html), "continue_available": "1", "resume": "1",
+    }, follow_redirects=False)
+    assert result.status_code == 303
+    assert store.get_migration_job(1).credentials_map["skip_mailboxes"] == ["rehan@webcare.pk"]

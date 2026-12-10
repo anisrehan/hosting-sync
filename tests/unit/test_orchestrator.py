@@ -336,6 +336,56 @@ async def test_orchestrator_pause_and_ask_then_resume(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_partial_credentials_and_empty_database_reach_cutover(tmp_path):
+    class AccountWithMixedCredentials(MockMigrationAdapter):
+        async def describe_account(self, identifier):
+            detail = await super().describe_account(identifier)
+            detail.databases[0].users.insert(0, DatabaseUser(username="unused_wp_user"))
+            detail.databases.extend([
+                DatabaseInfo(name="empty_db", size_bytes=0, table_count=0),
+                DatabaseInfo(name="other_db", users=[DatabaseUser(username="other_user")]),
+                DatabaseInfo(name="no_user_db", table_count=1),
+            ])
+            detail.mailboxes.append(MailboxInfo(email="later@arp.pk"))
+            return detail
+
+    MockMigrationAdapter.calls = []
+    store = StateStore(tmp_path / "partial.db")
+    source = store.create_server("Source", ServerAuth(panel_type="plesk", host="source.example"))
+    target = store.create_server("Target", ServerAuth(panel_type="cpanel", host="target.example"))
+    orch = MigrationOrchestrator(
+        store, adapter_factory=AccountWithMixedCredentials, relay_fn=_fake_relay,
+        php_helper_factory=MockPhpHelper, imap_sync_fn=_fake_imap_sync, imap_verify_fn=_fake_imap_verify,
+    )
+    job_id = await orch.build_plan(source, target, "arp.pk", "arp", "arp.pk")
+    orch.start_job(job_id)
+    await orch._tasks[job_id]
+    creds = store.get_migration_job(job_id).credentials_map
+    assert creds["waiting_for"]["unavailable_databases"] == ["no_user_db"]
+    creds["db_passwords"]["wp_u1"] = "DbPassword"
+    creds["use_available_db_passwords"] = True
+    store.save_migration_credentials(job_id, creds)
+    orch.start_job(job_id)
+    await orch._tasks[job_id]
+
+    creds = store.get_migration_job(job_id).credentials_map
+    assert creds["waiting_for"]["type"] == "mailbox"
+    creds["mailboxes"]["info@arp.pk"] = {"src_password": "MailPassword"}
+    creds["skip_mailboxes"] = ["later@arp.pk"]
+    store.save_migration_credentials(job_id, creds)
+    orch.start_job(job_id)
+    await orch._tasks[job_id]
+
+    job = store.get_migration_job(job_id)
+    assert job.status == "ready_for_cutover"
+    assert job.report.skipped_databases == ["no_user_db", "other_db"]
+    assert job.report.skipped_mailboxes == ["later@arp.pk"]
+    assert set(job.report.db_tables) == {"wp_arp -> arp_wp_arp"}
+    assert ("create_database", "arp", "arp_empty_db") in MockMigrationAdapter.calls
+    assert ("imap_sync", "info@arp.pk") in MockMigrationAdapter.calls
+
+
+@pytest.mark.asyncio
 async def test_orchestrator_logs_empty_exception_type(tmp_path):
     import httpx
 

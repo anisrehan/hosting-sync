@@ -33,6 +33,7 @@ from hostingsync.transport.php_helper import (
     TargetZipWriteError,
 )
 from hostingsync.verify.checker import (
+    file_needs_copy,
     verify_databases,
     verify_file_manifests,
     verify_mailboxes_imap as default_imap_verify,
@@ -44,9 +45,10 @@ class _FastZipUnavailable(RuntimeError):
 
 
 _ZIP_PULL_SLICE_BYTES = 16 * 1024 * 1024
-_ZIP_BATCH_MAX_ENTRIES = 2000
-_ZIP_CREATE_BATCH_BYTES = 64 * 1024 * 1024
+_ZIP_BATCH_MAX_ENTRIES = 20_000
+_ZIP_CREATE_BATCH_BYTES = 384 * 1024 * 1024
 _ZIP_EXTRACT_WINDOW = 64
+_ZIP_LARGE_EXTRACT_WINDOW = 1024
 
 
 def _format_exc(exc: Exception, secrets_list: list[Optional[str]]) -> str:
@@ -243,16 +245,18 @@ class MigrationOrchestrator:
     def retry_step(self, job_id: int, step_name: str, *, use_ftps: bool = False) -> None:
         if self.is_running(job_id):
             return
+        step = next((s for s in self.store.get_steps(job_id) if s.step_name == step_name), None)
+        if step is None:
+            return
         if use_ftps:
             if step_name != "transfer_files":
                 return
-            step = next((s for s in self.store.get_steps(job_id) if s.step_name == step_name), None)
-            if step is None or step.status not in ("failed", "stopped", "pending"):
+            if step.status not in ("failed", "stopped", "pending"):
                 return
         self.store.update_step(
             job_id, step_name, status="pending", progress_pct=0,
             message="Queued for retry via FTPS" if use_ftps else "Queued for retry",
-            details={"use_ftps": use_ftps} if step_name == "transfer_files" else None,
+            details={**step.details, "use_ftps": use_ftps} if step_name == "transfer_files" else None,
         )
         self.start_job(job_id)
 
@@ -263,7 +267,17 @@ class MigrationOrchestrator:
     def run_delta_sync(self, job_id: int) -> None:
         if self.is_running(job_id):
             return
-        for sname in ("transfer_files", "transfer_databases", "sync_mail", "verify"):
+        steps = {s.step_name: s for s in self.store.get_steps(job_id)}
+        if not steps or steps["transfer_files"].status not in ("done", "skipped"):
+            return
+        files = steps["transfer_files"]
+        self.store.update_step(
+            job_id, "transfer_files", status="pending", progress_pct=0, message="Queued for delta sync",
+            details={**files.details, "delta": True, "use_ftps": False},
+        )
+        for sname in ("transfer_databases", "sync_mail", "verify"):
+            if steps[sname].status == "skipped":
+                continue
             self.store.update_step(job_id, sname, status="pending", progress_pct=0, message="Queued for delta sync")
         self.start_job(job_id)
 
@@ -286,11 +300,19 @@ class MigrationOrchestrator:
         dst_adapter = self._adapter_factory(dst_srv.auth)
         plan = job.plan
         detail = plan.source_detail
+        steps_by_name = {s.step_name: s for s in self.store.get_steps(job_id)}
+        provisioned = steps_by_name["provision_databases"].details
+        plan.db_name_map.update(provisioned.get("db_name_map", {}))
+        plan.db_user_map.update(provisioned.get("db_user_map", {}))
         creds = dict(job.credentials_map)
         creds.setdefault("db_passwords", {})
         target_db_passwords = creds.setdefault("target_db_passwords", {})
         creds.setdefault("mailboxes", {})
         creds.pop("waiting_for", None)
+        skipped_databases = set(creds.get("skip_databases", []))
+        skipped_mailboxes = set(creds.get("skip_mailboxes", []))
+        databases = [db for db in detail.databases if db.name not in skipped_databases]
+        mailboxes = [mb for mb in detail.mailboxes if mb.email not in skipped_mailboxes]
         generated = dict(job.generated_credentials)
         generated.setdefault("db_passwords", {})
         generated.setdefault("mailboxes", {})
@@ -304,7 +326,6 @@ class MigrationOrchestrator:
 
         self.store.update_migration_job_status(job_id, "running")
         self._emit(job_id, "job", {"status": "running"})
-        steps_by_name = {s.step_name: s for s in self.store.get_steps(job_id)}
 
         src_account_id = (
             detail.summary.primary_domain
@@ -351,6 +372,7 @@ class MigrationOrchestrator:
                 self._set_step(job_id, "transfer_files", status="running", progress_pct=5, message="Preparing file transfer...", mark_started=True)
                 src_docroot = detail.domains[0].docroot if detail.domains else ""
                 use_ftps = bool(st.details.get("use_ftps"))
+                delta = bool(st.details.get("delta")) or "src_manifest" in st.details
                 if use_ftps and self.store.has_file_checkpoint_batches(job_id):
                     raise RuntimeError("Use the regular Retry button to resume the saved ZIP batches.")
                 ftp_holder: dict[str, Any] = {"src": None, "dst": None}
@@ -371,6 +393,7 @@ class MigrationOrchestrator:
                                 src_ip_hint=detail.summary.ip or "",
                                 stop_ev=stop_ev,
                                 all_secrets=all_secrets,
+                                previous_manifest=st.details.get("src_manifest", {}) if delta else None,
                             )
                     except InterruptedError:
                         raise
@@ -417,10 +440,13 @@ class MigrationOrchestrator:
                             self._log(job_id, "Copying site files via FTPS", "transfer_files")
                         relay_options = {}
                         if self._relay_fn is default_relay_files:
+                            relay_options["inventory_cb"] = lambda manifest: self._save_file_inventory(job_id, manifest)
                             relay_options["available_bytes"] = await self._destination_free_bytes(
                                 dst_adapter, dst_account_id, dst_helper=None, job_id=job_id, all_secrets=all_secrets,
                                 ftp_creds=dst_ftp, domain=job.target_domain,
                             )
+                        if delta:
+                            relay_options["previous_manifest"] = st.details.get("src_manifest", {})
                         relay_res = await asyncio.to_thread(self._relay_fn, src_ftp, dst_ftp, _ftp_prog, stop_ev, **relay_options)
                 finally:
                     if ftp_holder["src"] and ftp_holder["src"].temporary:
@@ -442,6 +468,21 @@ class MigrationOrchestrator:
                             all_secrets.append(entry["password"])
                 self.store.save_migration_credentials(job_id, creds)
 
+                file_details = next(step.details for step in self.store.get_steps(job_id)
+                                    if step.step_name == "transfer_files")
+                manifest = relay_res.get("manifest", {})
+                inventory = file_details.get("pending_manifest", manifest)
+                if delta or "pending_manifest" in file_details:
+                    manifest = {**inventory, **{
+                        path: {**inventory.get(path, {}), **info} for path, info in manifest.items()
+                    }}
+                rewrite_paths = (set(configs) | set(file_details.get("pending_config_paths", []))) & manifest.keys()
+                if delta and rewrite_paths and databases and steps_by_name["provision_databases"].status == "done":
+                    self.store.update_step(job_id, "transfer_files", details={
+                        **file_details, "pending_config_paths": sorted(rewrite_paths),
+                    })
+                    await self._rewrite_copied_configs(dst_adapter, dst_account_id, job.target_domain, rewrite_paths,
+                                                       plan, target_db_passwords, skipped_databases)
                 summary_msg = f"Copied {relay_res['files_copied']} file(s) ({relay_res['bytes_copied']} bytes)"
                 self._log(job_id, summary_msg, "transfer_files", secrets_list=all_secrets)
                 self._set_step(
@@ -453,9 +494,10 @@ class MigrationOrchestrator:
                     details={
                         "files_copied": relay_res["files_copied"],
                         "bytes_copied": relay_res["bytes_copied"],
-                        "src_manifest": relay_res.get("manifest", {}),
-                        "dst_manifest": relay_res.get("dst_manifest", {}),
-                        "config_paths": list(configs.keys()),
+                        "initial_manifest": file_details.get("initial_manifest", inventory),
+                        "src_manifest": manifest,
+                        "dst_manifest": relay_res.get("dst_manifest", manifest) if not delta else manifest,
+                        "config_paths": sorted(rewrite_paths | (set(st.details.get("config_paths", [])) & manifest.keys())),
                     },
                     mark_finished=True,
                 )
@@ -499,23 +541,39 @@ class MigrationOrchestrator:
                         self._log(job_id, f"Recovered {len(recovered)} database password(s) from copied OpenCart configuration.",
                                   "provision_databases")
 
-                missing_db_users: list[str] = []
-                for db in detail.databases:
-                    for u in db.users:
-                        if not creds["db_passwords"].get(u.username):
-                            missing_db_users.append(u.username)
-
-                if missing_db_users and job.password_policy == "pause_and_ask":
-                    creds["waiting_for"] = {"type": "db", "items": sorted(set(missing_db_users))}
+                if creds.pop("use_available_db_passwords", False):
+                    skipped_databases.update(
+                        db.name for db in databases if not db.is_empty
+                        and not any(creds["db_passwords"].get(u.username) for u in db.users)
+                    )
+                    creds["skip_databases"] = sorted(skipped_databases)
+                    creds["allow_missing_db_users"] = True
+                    databases = [db for db in databases if db.name not in skipped_databases]
                     self.store.save_migration_credentials(job_id, creds)
-                    msg = f"Waiting for DB user password(s): {', '.join(creds['waiting_for']['items'])}"
+
+                copy_databases = [db for db in databases if not db.is_empty]
+                no_user = [db.name for db in copy_databases if not db.users]
+                missing_db_users = {
+                    u.username
+                    for db in copy_databases
+                    if not (creds.get("allow_missing_db_users")
+                            and any(creds["db_passwords"].get(u.username) for u in db.users))
+                    for u in db.users if not creds["db_passwords"].get(u.username)
+                }
+                if no_user or (missing_db_users and job.password_policy == "pause_and_ask"):
+                    waiting = {"type": "db", "items": sorted(missing_db_users)}
+                    if no_user:
+                        waiting["unavailable_databases"] = no_user
+                    creds["waiting_for"] = waiting
+                    self.store.save_migration_credentials(job_id, creds)
+                    msg = "Waiting for database credentials or skip selections"
                     self._log(job_id, msg, "provision_databases", level="warning", secrets_list=all_secrets)
                     self._set_step(job_id, "provision_databases", status="waiting_input", message=msg)
                     self.store.update_migration_job_status(job_id, "waiting_input")
                     self._emit(job_id, "job", {"status": "waiting_input"})
                     return
 
-                for uname in missing_db_users:
+                for uname in sorted(missing_db_users):
                     pw = secrets.token_urlsafe(16)
                     creds["db_passwords"][uname] = pw
                     mapped_u = plan.db_user_map.get(uname, uname)
@@ -524,11 +582,13 @@ class MigrationOrchestrator:
                 self.store.save_migration_credentials(job_id, creds)
                 self.store.save_generated_credentials(job_id, generated)
 
-                for db in detail.databases:
+                for db in databases:
                     target_db = plan.db_name_map.get(db.name, db.name)
                     created_db = await dst_adapter.create_database(dst_account_id, target_db)
                     plan.db_name_map[db.name] = created_db
                     for u in db.users:
+                        if not creds["db_passwords"].get(u.username):
+                            continue
                         target_u = plan.db_user_map.get(u.username, u.username)
                         pw = target_db_passwords.setdefault(u.username, creds["db_passwords"][u.username])
                         created_u = await dst_adapter.create_db_user(dst_account_id, target_u, pw)
@@ -536,54 +596,29 @@ class MigrationOrchestrator:
                         await dst_adapter.grant_db_user(dst_account_id, created_db, created_u, u.privileges)
                 self.store.save_migration_credentials(job_id, creds)
 
-                # Rewrite target app config files if DB names/users/passwords changed
-                if cfg_paths and detail.databases:
-                    pass_map = {
-                        **target_db_passwords,
-                        **{plan.db_user_map.get(k, k): v for k, v in target_db_passwords.items()},
-                    }
-                    if hasattr(dst_adapter, "read_webroot_file") and hasattr(dst_adapter, "write_webroot_file"):
-                        for cpath in sorted(cfg_paths):
-                            try:
-                                raw = await dst_adapter.read_webroot_file(dst_account_id, cpath, docroot="")
-                                updated, changed = rewrite_config_db_credentials(
-                                    cpath, raw, plan.db_name_map, plan.db_user_map, pass_map
-                                )
-                                if changed:
-                                    await dst_adapter.write_webroot_file(dst_account_id, cpath, updated, docroot="")
-                            except Exception:
-                                pass
-                    else:
-                        dst_ftp = await dst_adapter.create_temp_ftp(dst_account_id, domain=job.target_domain, docroot="")
-                        try:
-                            def _rewrite_configs():
-                                with self._ftp_client_factory(dst_ftp) as ftp:
-                                    for cpath in sorted(cfg_paths):
-                                        try:
-                                            raw = ftp.download_bytes(cpath).decode("utf-8", errors="replace")
-                                            updated, changed = rewrite_config_db_credentials(
-                                                cpath, raw, plan.db_name_map, plan.db_user_map, pass_map
-                                            )
-                                            if changed:
-                                                ftp.upload_bytes(cpath, updated.encode("utf-8"))
-                                        except Exception:
-                                            pass
-                            await asyncio.to_thread(_rewrite_configs)
-                        finally:
-                            if dst_ftp.temporary:
-                                await dst_adapter.delete_temp_ftp(dst_account_id, dst_ftp.username, job.target_domain)
+                if cfg_paths and databases:
+                    await self._rewrite_copied_configs(dst_adapter, dst_account_id, job.target_domain, cfg_paths,
+                                                       plan, target_db_passwords, skipped_databases)
 
-                msg = f"Provisioned {len(detail.databases)} database(s)"
+                empty_databases = [db.name for db in databases if db.is_empty]
+                msg = f"Provisioned {len(databases)} database(s)"
+                if empty_databases:
+                    msg += f". Empty databases need no data copy: {', '.join(empty_databases)}"
                 self._log(job_id, msg, "provision_databases", secrets_list=all_secrets)
-                self._set_step(job_id, "provision_databases", status="done", progress_pct=100, message=msg, mark_finished=True)
+                self._set_step(
+                    job_id, "provision_databases", status="done", progress_pct=100, message=msg,
+                    details={"db_name_map": plan.db_name_map, "db_user_map": plan.db_user_map,
+                             "empty_databases": empty_databases}, mark_finished=True,
+                )
 
             # 4. transfer_databases
             st = steps_by_name["transfer_databases"]
             if st.status not in ("done", "skipped"):
                 if stop_ev.is_set():
                     raise InterruptedError("Stopped")
-                if not detail.databases:
-                    self._set_step(job_id, "transfer_databases", status="done", progress_pct=100, message="No databases to copy", mark_started=True, mark_finished=True)
+                copy_databases = [db for db in databases if not db.is_empty]
+                if not copy_databases:
+                    self._set_step(job_id, "transfer_databases", status="done", progress_pct=100, message="No databases to copy", details={}, mark_started=True, mark_finished=True)
                 else:
                     self._set_step(job_id, "transfer_databases", status="running", progress_pct=10, message="Deploying DB transfer helpers...", mark_started=True)
                     src_docroot = detail.domains[0].docroot if detail.domains else ""
@@ -606,13 +641,13 @@ class MigrationOrchestrator:
                     try:
                         await self._deploy_helper(src_adapter, src_account_id, src_helper, docroot=src_docroot)
                         await self._deploy_helper(dst_adapter, dst_account_id, dst_helper, docroot="")
-                        total_dbs = len(detail.databases)
-                        for idx, db in enumerate(detail.databases, start=1):
+                        total_dbs = len(copy_databases)
+                        for idx, db in enumerate(copy_databases, start=1):
                             if stop_ev.is_set():
                                 raise InterruptedError("Stopped")
-                            if not db.users:
-                                raise RuntimeError(f"Database '{db.name}' has no attached user to dump with.")
-                            src_u = db.users[0].username
+                            src_u = next((u.username for u in db.users if creds["db_passwords"].get(u.username)), None)
+                            if not src_u:
+                                raise RuntimeError(f"Database '{db.name}' has no source credentials available.")
                             src_pw = creds["db_passwords"][src_u]
                             dst_db = plan.db_name_map.get(db.name, db.name)
                             dst_u = plan.db_user_map.get(src_u, src_u)
@@ -650,7 +685,7 @@ class MigrationOrchestrator:
                         if dst_ftp and dst_ftp.temporary:
                             await dst_adapter.delete_temp_ftp(dst_account_id, dst_ftp.username, job.target_domain)
 
-                    msg = f"Copied {len(detail.databases)} database(s)"
+                    msg = f"Copied {len(copy_databases)} database(s)"
                     self._log(job_id, msg, "transfer_databases", secrets_list=all_secrets)
                     self._set_step(
                         job_id,
@@ -669,7 +704,7 @@ class MigrationOrchestrator:
                     raise InterruptedError("Stopped")
                 self._set_step(job_id, "create_mailboxes", status="running", progress_pct=10, message="Provisioning mailboxes...", mark_started=True)
                 missing_mbs: list[str] = []
-                for mb in detail.mailboxes:
+                for mb in mailboxes:
                     mb_entry = creds["mailboxes"].get(mb.email) or {}
                     if not (mb_entry.get("dst_password") or mb_entry.get("src_password") or mb_entry.get("password_hash")):
                         missing_mbs.append(mb.email)
@@ -692,7 +727,7 @@ class MigrationOrchestrator:
                 self.store.save_migration_credentials(job_id, creds)
                 self.store.save_generated_credentials(job_id, generated)
 
-                for mb in detail.mailboxes:
+                for mb in mailboxes:
                     mb_entry = creds["mailboxes"].get(mb.email) or {}
                     pw = mb_entry.get("dst_password") or mb_entry.get("src_password") or ""
                     pwhash = mb_entry.get("password_hash") or ""
@@ -702,7 +737,7 @@ class MigrationOrchestrator:
                 for fw in detail.forwarders:
                     await dst_adapter.create_forwarder(dst_account_id, fw.source, fw.destination)
 
-                msg = f"Created {len(detail.mailboxes)} mailbox(es) and {len(detail.forwarders)} forwarder(s)"
+                msg = f"Created {len(mailboxes)} mailbox(es) and {len(detail.forwarders)} forwarder(s)"
                 self._log(job_id, msg, "create_mailboxes", secrets_list=all_secrets)
                 self._set_step(job_id, "create_mailboxes", status="done", progress_pct=100, message=msg, mark_finished=True)
 
@@ -711,14 +746,14 @@ class MigrationOrchestrator:
             if st.status not in ("done", "skipped"):
                 if stop_ev.is_set():
                     raise InterruptedError("Stopped")
-                if not detail.mailboxes:
+                if not mailboxes:
                     self._set_step(job_id, "sync_mail", status="done", progress_pct=100, message="No mailboxes to sync", mark_started=True, mark_finished=True)
                 else:
                     self._set_step(job_id, "sync_mail", status="running", progress_pct=0, message="Syncing IMAP mailboxes...", mark_started=True)
                     synced = 0
                     skipped_mbs: list[str] = []
-                    total_mbs = len(detail.mailboxes)
-                    for idx, mb in enumerate(detail.mailboxes, start=1):
+                    total_mbs = len(mailboxes)
+                    for idx, mb in enumerate(mailboxes, start=1):
                         if stop_ev.is_set():
                             raise InterruptedError("Stopped")
                         mb_entry = creds["mailboxes"].get(mb.email) or {}
@@ -779,7 +814,7 @@ class MigrationOrchestrator:
 
                 mb_creds = [
                     {"email": mb.email, **(creds["mailboxes"].get(mb.email) or {})}
-                    for mb in detail.mailboxes
+                    for mb in mailboxes
                     if (creds["mailboxes"].get(mb.email) or {}).get("src_password")
                 ]
                 mail_res = (
@@ -796,6 +831,10 @@ class MigrationOrchestrator:
                     db_tables=db_res["databases"],
                     mail_ok=mail_res["ok"],
                     mail_folders=mail_res["mailboxes"],
+                    skipped_databases=sorted(skipped_databases),
+                    skipped_mailboxes=sorted(
+                        skipped_mailboxes | set(cur_steps["sync_mail"].details.get("skipped_mailboxes", []))
+                    ),
                     summary=(
                         f"Files: {'OK' if file_res['ok'] else 'WARN'} ({file_res['checked']} checked) | "
                         f"DBs: {'OK' if db_res['ok'] else 'WARN'} | "
@@ -835,6 +874,49 @@ class MigrationOrchestrator:
                     break
             self.store.update_migration_job_status(job_id, "failed")
             self._emit(job_id, "job", {"status": "failed", "error": err_msg})
+
+    async def _rewrite_copied_configs(
+        self, adapter, account_id, domain, paths, plan, target_passwords, skipped_databases,
+    ) -> None:
+        pass_map = {
+            **target_passwords,
+            **{plan.db_user_map.get(user, user): password for user, password in target_passwords.items()},
+        }
+
+        def rewrite(path, raw):
+            entries = extract_db_credentials(path, raw)
+            if not entries or entries[0]["db"] in skipped_databases:
+                return raw, False
+            return rewrite_config_db_credentials(path, raw, plan.db_name_map, plan.db_user_map, pass_map)
+
+        if hasattr(adapter, "read_webroot_file") and hasattr(adapter, "write_webroot_file"):
+            for path in sorted(paths):
+                raw = await adapter.read_webroot_file(account_id, path, docroot="")
+                updated, changed = rewrite(path, raw)
+                if changed:
+                    await adapter.write_webroot_file(account_id, path, updated, docroot="")
+            return
+
+        ftp_creds = await adapter.create_temp_ftp(account_id, domain=domain, docroot="")
+        try:
+            def rewrite_via_ftp():
+                with self._ftp_client_factory(ftp_creds) as ftp:
+                    for path in sorted(paths):
+                        raw = ftp.download_bytes(path).decode("utf-8", errors="replace")
+                        updated, changed = rewrite(path, raw)
+                        if changed:
+                            ftp.upload_bytes(path, updated.encode("utf-8"))
+
+            await asyncio.to_thread(rewrite_via_ftp)
+        finally:
+            if ftp_creds.temporary:
+                await adapter.delete_temp_ftp(account_id, ftp_creds.username, domain)
+
+    def _save_file_inventory(self, job_id: int, manifest: dict) -> None:
+        details = next(step.details for step in self.store.get_steps(job_id) if step.step_name == "transfer_files")
+        details.setdefault("initial_manifest", details.get("src_manifest", manifest))
+        details["pending_manifest"] = manifest
+        self.store.update_step(job_id, "transfer_files", details=details)
 
     async def _read_copied_configs(self, adapter, account_id: str, domain: str, paths: list[str]) -> dict[str, str]:
         configs = {}
@@ -962,6 +1044,7 @@ class MigrationOrchestrator:
         src_ip_hint: str,
         stop_ev: threading.Event,
         all_secrets: list[Optional[str]],
+        previous_manifest: Optional[dict] = None,
     ) -> Optional[dict]:
         src_ip = src_ip_hint or await src_adapter.get_server_ip()
         dst_ip = await dst_adapter.get_server_ip()
@@ -1014,8 +1097,11 @@ class MigrationOrchestrator:
                 return await self._transfer_zip_batches(
                     job_id, src_helper, dst_helper, src_adapter, dst_adapter, src_account_id, dst_account_id,
                     dst_domain, ftp_holder, stop_ev, all_secrets, checkpoint=checkpoint,
+                    previous_manifest=previous_manifest,
                 )
 
+            if previous_manifest is not None:
+                return None
             self._set_step(job_id, "transfer_files", progress_pct=20, message="Creating zip archive on source server...")
             zip_info = await src_helper.create_zip()
             zip_size = int(zip_info.get("zip_size") or 0)
@@ -1074,6 +1160,7 @@ class MigrationOrchestrator:
         all_secrets: list[Optional[str]],
         *,
         checkpoint: Optional[dict] = None,
+        previous_manifest: Optional[dict] = None,
     ) -> dict:
         saved_batches = checkpoint["batches"] if checkpoint else {}
         if checkpoint:
@@ -1087,9 +1174,36 @@ class MigrationOrchestrator:
             self.store.save_file_checkpoint_archives(job_id, src_helper.source_zip_name, dst_helper.target_zip_name)
 
         self._set_step(job_id, "transfer_files", progress_pct=20, message="Listing files on the source server...")
-        source_space = await src_helper.zip_inventory()
+        if previous_manifest is None:
+            source_space = await src_helper.zip_inventory(with_hashes=True)
+            target_inventory = {}
+            target_hashes = {}
+        else:
+            source_space, target = await asyncio.gather(
+                src_helper.zip_inventory(with_hashes=True),
+                dst_helper.zip_inventory(with_hashes=True),
+            )
+            target_inventory = target["entries"]
+            target_hashes = target.get("hashes", {})
         inventory = source_space["entries"]
         fingerprints = source_space.get("fingerprints", {})
+        hashes = source_space.get("hashes", {})
+        manifest = {
+            path: {"size": size, "sha256": hashes[path]}
+            for path, size in inventory.items() if size >= 0
+        }
+        self._save_file_inventory(job_id, manifest)
+        if previous_manifest is not None:
+            inventory = {
+                path: size for path, size in inventory.items()
+                if (size < 0 and target_inventory.get(path) != -1)
+                or (size >= 0 and file_needs_copy(
+                    manifest[path],
+                    {"size": target_inventory[path], "sha256": target_hashes.get(path)}
+                    if target_inventory.get(path, -1) >= 0 else {},
+                    previous_manifest.get(path, {}),
+                ))
+            }
         batches: dict[int, dict] = {}
         if checkpoint:
             receipts = {int(batch): receipt for batch, receipt in target_state["batches"].items()}
@@ -1097,6 +1211,7 @@ class MigrationOrchestrator:
                 if receipts.get(batch_id) != saved["sha256"]:
                     continue
                 if all(inventory.get(path) == size and fingerprints.get(path) == fingerprint
+                       and (not saved.get("hashes") or saved["hashes"].get(path) == hashes.get(path))
                        for path, (size, fingerprint) in saved["entries"].items()):
                     batches[batch_id] = saved
 
@@ -1194,6 +1309,7 @@ class MigrationOrchestrator:
                         )
                     record = {
                         "entries": {path: [size, fingerprints.get(path)] for path, size in selected},
+                        "hashes": {path: hashes[path] for path in expected},
                         "configs": zip_info["configs"],
                         "zip_size": zip_size,
                         "sha256": zip_info["zip_sha256"],
@@ -1451,7 +1567,10 @@ class MigrationOrchestrator:
             dst_manifest: dict = {}
             extract_errors: list[str] = []
             start_idx = 0
-            batch_limit = _ZIP_EXTRACT_WINDOW if stage_batch is not None else 1000
+            batch_limit = (
+                max(_ZIP_EXTRACT_WINDOW, min(zip_info["files"], _ZIP_LARGE_EXTRACT_WINDOW))
+                if stage_batch is not None else 1000
+            )
             extract_retries = 0
             retried_forbidden = False
             has_exp_size = "expected_size" in extract_params

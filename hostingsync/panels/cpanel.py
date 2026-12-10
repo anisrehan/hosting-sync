@@ -430,6 +430,9 @@ class CPanelAdapter:
                         DatabaseInfo(
                             name=dbname,
                             size_bytes=int(size_val) if size_val is not None else None,
+                            table_count=(
+                                int(db_item["table_count"]) if str(db_item.get("table_count")).isdigit() else None
+                            ),
                             users=db_users,
                         )
                     )

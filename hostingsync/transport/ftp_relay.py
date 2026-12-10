@@ -11,6 +11,7 @@ from typing import Callable, Optional
 
 from hostingsync.core.models import FtpCredentials
 from hostingsync.transport.config_scan import is_known_config_path
+from hostingsync.verify.checker import file_needs_copy
 
 ProgressCallback = Callable[[int, int, str], None]
 _MAX_CONFIG_BYTES = 1024 * 1024
@@ -298,6 +299,8 @@ def relay_files(
     stop_event: Optional[threading.Event] = None,
     *,
     available_bytes: Optional[int] = None,
+    inventory_cb: Optional[Callable[[dict], None]] = None,
+    previous_manifest: Optional[dict] = None,
 ) -> dict:
     """Stream all files from src FTP to dst FTP, building a SHA-256 manifest and capturing DB configs."""
     manifest: dict[str, dict] = {}
@@ -310,9 +313,11 @@ def relay_files(
 
     with FtpClient(src_creds) as src_ftp:
         files = src_ftp.walk_files(".", progress_cb=progress_cb, stop_event=stop_event)
+        if inventory_cb:
+            inventory_cb({path: {"size": size} for path, size in files})
         total = len(files)
         required_bytes = sum(size for _, size in files)
-        if available_bytes is not None and required_bytes > available_bytes:
+        if previous_manifest is None and available_bytes is not None and required_bytes > available_bytes:
             raise RuntimeError(
                 f"Insufficient target disk space: need {required_bytes:,} bytes "
                 f"for the staged files, have {available_bytes:,} bytes available."
@@ -321,6 +326,9 @@ def relay_files(
             progress_cb(0, total, f"Found {total} file(s); connecting to target FTP...")
 
         with FtpClient(dst_creds) as dst_ftp:
+            target_files = (
+                dict(dst_ftp.walk_files(".", stop_event=stop_event)) if previous_manifest is not None else {}
+            )
             stage = f"_hs_{secrets.token_hex(16)}.unpack"
             dst_ftp.ftp.mkd(stage)
             staged: list[tuple[str, str]] = []
@@ -336,12 +344,20 @@ def relay_files(
                     if stop_event and stop_event.is_set():
                         raise InterruptedError("File transfer stopped by user.")
                     data = src_ftp.download_bytes(rel_path)
+                    source_info = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                    manifest[rel_path] = source_info
+                    if previous_manifest is not None and rel_path in target_files:
+                        previous = previous_manifest.get(rel_path, {})
+                        target_info = {"size": target_files[rel_path]}
+                        if file_needs_copy(source_info, target_info, previous) and len(data) == target_info["size"]:
+                            target_info["sha256"] = hashlib.sha256(dst_ftp.download_bytes(rel_path)).hexdigest()
+                        if not file_needs_copy(source_info, target_info, previous):
+                            continue
                     if available_bytes is not None and bytes_copied + len(data) > available_bytes:
                         raise RuntimeError("Insufficient target disk space for the staged files.")
                     temporary = f"{stage}/file.{idx}"
                     staged.append((rel_path, temporary))
                     dst_ftp.upload_bytes(temporary, data, created_cache={stage})
-                    manifest[rel_path] = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
                     bytes_copied += len(data)
                     files_copied += 1
                     if is_known_config_path(rel_path) and len(data) <= _MAX_CONFIG_BYTES:

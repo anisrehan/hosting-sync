@@ -16,6 +16,11 @@
     </div>
     <div class="actions-row">
       <a href="/migrations" class="btn">← Migrations</a>
+      {% for step in steps if step.step_name == "transfer_files" %}
+        {% if "initial_manifest" in step.details or "src_manifest" in step.details %}
+        <a href="/api/migrations/{{ job.id }}/file-manifest.json" class="btn">Download file inventory</a>
+        {% endif %}
+      {% endfor %}
       {% if job.status in ("planned", "stopped", "failed") %}
       <form method="post" action="/migrations/{{ job.id }}/start">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -36,17 +41,33 @@
   <form method="post" action="/migrations/{{ job.id }}/credentials" class="card" style="margin-bottom:1rem; border-color:#f59e0b; background:#fffbeb;">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <input type="hidden" name="resume" value="1">
-    <h2>Input Required to Continue ({{ wf["type"] | upper }})</h2>
-    <p class="subtitle">These passwords could not be recovered automatically under <strong>pause_and_ask</strong> policy:</p>
+    <h2>{{ "Database" if wf["type"] == "db" else "Mailbox" }} credentials</h2>
+    <p class="subtitle">Enter the passwords you have. You can skip individual items or continue with the passwords available.</p>
     <div class="form-grid">
       {% for item in wf["items"] %}
       <div class="field">
         <label for="wf-{{ loop.index }}">{{ item }}</label>
-        <input id="wf-{{ loop.index }}" name="{{ 'db_pw_' if wf['type'] == 'db' else 'mb_pw_' }}{{ item }}" type="password" required>
+        <input id="wf-{{ loop.index }}" name="{{ 'db_pw_' if wf['type'] == 'db' else 'mb_pw_' }}{{ item }}" type="password">
+        {% if wf["type"] == "mailbox" %}
+        <label><input type="checkbox" name="skip_mailbox" value="{{ item }}"> Skip {{ item }}</label>
+        {% endif %}
       </div>
       {% endfor %}
+      {% if wf["type"] == "db" %}
+        {% for db in job.plan.source_detail.databases %}
+          {% set users = db.users | map(attribute="username") | list %}
+          {% if db.name not in job.credentials_map.get("skip_databases", []) and not db.is_empty %}
+            {% if db.name in wf.get("unavailable_databases", []) %}
+              <div class="field"><label><input type="checkbox" name="skip_db" value="{{ db.name }}"> Skip {{ db.name }} (no source database user)</label></div>
+            {% elif users | select("in", wf["items"]) | list %}
+              <div class="field"><label><input type="checkbox" name="skip_db" value="{{ db.name }}"> Skip {{ db.name }}</label></div>
+            {% endif %}
+          {% endif %}
+        {% endfor %}
+      {% endif %}
     </div>
-    <button type="submit" class="btn btn-primary">Save Passwords &amp; Resume</button>
+    <button type="submit" class="btn btn-primary">Save choices and resume</button>
+    <button type="submit" name="continue_available" value="1" class="btn">Continue with available passwords</button>
   </form>
   {% endif %}
 
@@ -109,6 +130,12 @@
       <a href="/api/migrations/{{ job.id }}/report.json" class="btn btn-sm">Download JSON</a>
     </div>
     <p>{{ job.report.summary }}</p>
+    {% if job.report.skipped_databases %}
+    <p>Skipped databases {{ job.report.skipped_databases | join(", ") }}</p>
+    {% endif %}
+    {% if job.report.skipped_mailboxes %}
+    <p>Skipped mailboxes {{ job.report.skipped_mailboxes | join(", ") }}</p>
+    {% endif %}
     <div class="cap-list">
       <div class="cap-item"><strong>Files:</strong> {{ "OK" if job.report.files_ok else "Issues" }} ({{ job.report.files_checked }} checked)</div>
       <div class="cap-item"><strong>Databases:</strong> {{ "OK" if job.report.db_ok else "Issues" }} ({{ job.report.db_tables | length }} DBs)</div>

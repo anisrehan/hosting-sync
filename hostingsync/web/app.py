@@ -651,6 +651,8 @@ def create_app(
         if not job:
             raise HTTPException(status_code=404, detail="Migration job not found.")
 
+        if orch.is_running(job_id):
+            return RedirectResponse(f"/migrations/{job_id}", status_code=status.HTTP_303_SEE_OTHER)
         creds = dict(job.credentials_map)
         creds.setdefault("db_passwords", {})
         creds.setdefault("mailboxes", {})
@@ -679,13 +681,34 @@ def create_app(
                     entry["dst_password"] = parts[1]
                     creds["mailboxes"][parts[0]] = entry
 
-        creds.pop("waiting_for", None)
+        waiting = creds.pop("waiting_for", None) or {}
+        continue_available = form.get("continue_available") == "1"
+        if job.status == "waiting_input" and job.plan:
+            detail = job.plan.source_detail
+            if waiting.get("type") == "db":
+                items = set(waiting["items"])
+                selectable = set(waiting.get("unavailable_databases", []))
+                selectable.update(db.name for db in detail.databases
+                                  if not db.is_empty and any(u.username in items for u in db.users))
+                skipped = set(creds.get("skip_databases", []))
+                creds["skip_databases"] = sorted(skipped | (set(form.getlist("skip_db")) & selectable))
+                if continue_available:
+                    creds["use_available_db_passwords"] = True
+            elif waiting.get("type") == "mailbox":
+                items = set(waiting["items"])
+                skipped = set(creds.get("skip_mailboxes", [])) | (set(form.getlist("skip_mailbox")) & items)
+                if continue_available:
+                    skipped.update(email for email in items if not any(
+                        (creds["mailboxes"].get(email) or {}).get(field)
+                        for field in ("src_password", "dst_password", "password_hash")
+                    ))
+                creds["skip_mailboxes"] = sorted(skipped)
         store.save_migration_credentials(job_id, creds)
 
         if str(form.get("resume") or "") == "1" or job.status == "waiting_input":
             for s in store.get_steps(job_id):
-                if s.status == "waiting_input":
-                    store.update_step(job_id, s.step_name, status="pending", message="Credentials supplied")
+                if s.status == "waiting_input" and s.step_name != "dns_cutover":
+                    store.update_step(job_id, s.step_name, status="pending", message="Credential choices saved")
             orch.start_job(job_id)
             return RedirectResponse(f"/migrations/{job_id}", status_code=status.HTTP_303_SEE_OTHER)
 
@@ -831,6 +854,21 @@ def create_app(
         target_ip = job.dns_cutover.target_ip if job.dns_cutover else ""
         res = await asyncio.to_thread(check_propagation, job.target_domain, target_ip)
         return JSONResponse(res)
+
+    @app.get("/api/migrations/{job_id}/file-manifest.json", response_class=JSONResponse)
+    async def migration_file_manifest(request: Request, job_id: int):
+        if not _session_user(request):
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        step = next((s for s in store.get_steps(job_id) if s.step_name == "transfer_files"), None)
+        if step is None or not any(key in step.details for key in ("initial_manifest", "src_manifest")):
+            raise HTTPException(status_code=404, detail="File inventory is unavailable.")
+        return JSONResponse(
+            {
+                "initial": step.details.get("initial_manifest", step.details.get("src_manifest", {})),
+                "latest_successful": step.details.get("src_manifest"),
+            },
+            headers={"Content-Disposition": f'attachment; filename="migration-{job_id}-files.json"'},
+        )
 
     @app.get("/api/migrations/{job_id}/report.json", response_class=JSONResponse)
     async def migration_report_json(request: Request, job_id: int):

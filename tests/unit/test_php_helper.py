@@ -616,8 +616,33 @@ async def test_real_php_zip_create_and_batched_stream_extract(tmp_path, monkeypa
         assert (dst_dir / "a.txt").read_bytes() == b"a" * 800
         assert (dst_dir / "b.txt").read_bytes() == b"b" * 800
         assert (dst_dir / "empty-dir").is_dir()
+        file_step = next(step for step in store.get_steps(job_id) if step.step_name == "transfer_files")
+        baseline = file_step.details["pending_manifest"]
+        assert file_step.details["initial_manifest"]["a.txt"]["sha256"] == baseline["a.txt"]["sha256"]
         store.update_step(job_id, "transfer_files", status="done")
         assert store.get_file_checkpoint(job_id) is None
+
+        # Simulate cutover with a same-size source edit, a destination customization,
+        # a removed source file, a missing destination file, and a new source file.
+        (src_dir / "a.txt").write_bytes(b"x" * 800)
+        (dst_dir / "b.txt").write_bytes(b"destination edit")
+        (src_dir / "c.txt").unlink()
+        (dst_dir / "d.txt").unlink()
+        (src_dir / "new.txt").write_bytes(b"new")
+        store.get_file_checkpoint(job_id, create=True)
+        stage_id = store.get_file_checkpoint(job_id)["stage_id"]
+        delta_receiver = deploy_target_helper()
+        delta = await MigrationOrchestrator(store)._transfer_zip_batches(
+            job_id, src_helper, delta_receiver, QuotaAdapter(100000), QuotaAdapter(100000),
+            "source", "target", delta_receiver.domain, {"src": None, "dst": None}, threading.Event(), [],
+            checkpoint=store.get_file_checkpoint(job_id), previous_manifest=baseline,
+        )
+        await delta_receiver.cleanup()
+        assert set(delta["manifest"]) == {"a.txt", "d.txt", "new.txt"}
+        assert (dst_dir / "a.txt").read_bytes() == b"x" * 800
+        assert (dst_dir / "b.txt").read_bytes() == b"destination edit"
+        assert (dst_dir / "c.txt").read_bytes() == b"c" * 600
+        assert (dst_dir / "d.txt").read_bytes() == b"d" * 600
 
         # An interrupted batch leaves only attempt-owned staging, which cleanup removes.
         await dst_helper.upload_zip_chunked(conflict_zip, local_zip)

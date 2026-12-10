@@ -67,7 +67,14 @@ class DatabaseUser(BaseModel):
 class DatabaseInfo(BaseModel):
     name: str
     size_bytes: Optional[int] = None
+    table_count: Optional[int] = None
     users: list[DatabaseUser] = Field(default_factory=list)
+
+    @property
+    def is_empty(self) -> bool:
+        return self.table_count == 0 or (
+            self.table_count is None and self.size_bytes == 0 and not self.users
+        )
 
 
 class MailboxInfo(BaseModel):
@@ -159,6 +166,8 @@ class VerificationReport(BaseModel):
     db_tables: dict[str, Any] = Field(default_factory=dict)
     mail_ok: bool = False
     mail_folders: dict[str, Any] = Field(default_factory=dict)
+    skipped_databases: list[str] = Field(default_factory=list)
+    skipped_mailboxes: list[str] = Field(default_factory=list)
     summary: str = ""
     generated_at: str = ""
 

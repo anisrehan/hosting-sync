@@ -229,19 +229,28 @@ if ($action === 'zip_inventory' || $action === 'zip_release') {
     try {
         $response = ['ok' => true];
         if ($action === 'zip_inventory') {
+            $payload = json_decode(file_get_contents('php://input'), true);
+            $with_hashes = !empty($payload['with_hashes']);
             $base = realpath(__DIR__);
             if ($base === false) throw new RuntimeException('Invalid docroot');
             $entries = [];
             $fingerprints = [];
+            $hashes = [];
             foreach (hs_source_entries($base, null) as $rel => $item) {
                 if ($item->isDir()) $entries[$rel] = -1;
                 elseif ($item->isFile()) {
                     $entries[$rel] = $item->getSize();
                     $fingerprints[$rel] = $item->getMTime() . ':' . $item->getCTime() . ':' . $item->getInode();
+                    if ($with_hashes) {
+                        $digest = @hash_file('sha256', $item->getPathname());
+                        if ($digest === false) throw new RuntimeException('Cannot hash source file: ' . $rel);
+                        $hashes[$rel] = $digest;
+                    }
                 }
             }
             $response['entries'] = (object)$entries;
             $response['fingerprints'] = (object)$fingerprints;
+            $response['hashes'] = (object)$hashes;
         } else {
             $payload = json_decode(file_get_contents('php://input'), true);
             $name = $payload['archive'] ?? hs_bundle_name();
@@ -317,6 +326,7 @@ if ($action === 'zip_create') {
                 if (!$zip->addFile($full, $rel)) {
                     throw new RuntimeException('Failed to add file to source zip: ' . $rel);
                 }
+                $zip->setCompressionName($rel, ZipArchive::CM_DEFLATE, 1);
                 $added_count++;
                 $manifest[$rel] = ['size' => (int)$sz];
                 $total_bytes += $sz;
@@ -874,8 +884,8 @@ if ($action === 'zip_pull') {
             CURLOPT_FOLLOWLOCATION => true,
             CURLOPT_SSL_VERIFYPEER => false,
             CURLOPT_SSL_VERIFYHOST => false,
-            CURLOPT_CONNECTTIMEOUT => 20,
-            CURLOPT_TIMEOUT => 300,
+            CURLOPT_CONNECTTIMEOUT => 8,
+            CURLOPT_TIMEOUT => 35,
             CURLOPT_HTTPHEADER => $hdrs,
         ]);
         $ok_exec = curl_exec($ch);
@@ -891,7 +901,7 @@ if ($action === 'zip_pull') {
             'http' => [
                 'method' => 'GET',
                 'header' => implode("\r\n", $hdrs) . "\r\n",
-                'timeout' => 300,
+                'timeout' => 35,
                 'ignore_errors' => true,
             ],
             'ssl' => [
@@ -1300,6 +1310,8 @@ class PhpHelperClient:
                     resp = await client.request(method, url, **req_kwargs)
                 except Exception as exc:
                     last_exc = exc
+                    if self._base_url and action in ("zip_create", "zip_extract", "zip_pull"):
+                        break
                     continue
                 if resp.status_code == 200:
                     self._base_url = url
@@ -1353,7 +1365,11 @@ class PhpHelperClient:
         resp = await self._request("GET", "ping")
         return resp.json()
 
-    async def zip_inventory(self) -> dict:
+    async def zip_inventory(self, *, with_hashes: bool = False) -> dict:
+        if with_hashes:
+            return (await self._request(
+                "POST", "zip_inventory", json_body={"with_hashes": True}, read_timeout=75.0
+            )).json()
         return (await self._request("GET", "zip_inventory")).json()
 
     async def release_source_zip(self, archive: str = "") -> dict:
@@ -1374,7 +1390,9 @@ class PhpHelperClient:
         await self._request("POST", "zip_checkpoint_release")
 
     async def create_zip(self, paths: Optional[list[str]] = None) -> dict:
-        resp = await self._request("POST", "zip_create", json_body={"paths": paths} if paths is not None else None)
+        resp = await self._request(
+            "POST", "zip_create", json_body={"paths": paths} if paths is not None else None, read_timeout=75.0
+        )
         payload = resp.json()
         if not payload.get("ok"):
             raise RuntimeError(payload.get("error") or "PHP zip_create failed.")
@@ -1599,6 +1617,7 @@ class PhpHelperClient:
                 "offset": offset,
                 "expected_len": expected_len,
             },
+            read_timeout=45.0,
         )
         payload = resp.json()
         if not payload.get("ok"):

@@ -2,6 +2,15 @@
 from hostingsync.mail.imap_engine import _connect, _list_folders, _quote_mailbox
 
 
+def file_needs_copy(source: dict, target: dict, previous: dict) -> bool:
+    if not target:
+        return True
+    digest = source.get("sha256")
+    if not digest:
+        return True
+    return digest != previous.get("sha256") and digest != target.get("sha256")
+
+
 def verify_file_manifests(src_manifest: dict, dst_manifest: dict) -> dict:
     """Compare source and destination SHA-256/size manifests."""
     mismatched: list[str] = []
