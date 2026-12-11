@@ -756,12 +756,14 @@ def create_app(
         return RedirectResponse(f"/migrations/{job_id}", status_code=status.HTTP_303_SEE_OTHER)
 
     @app.post("/migrations/{job_id}/delta-sync")
-    async def migration_delta_sync(request: Request, job_id: int, csrf_token: str = Form("")):
+    async def migration_delta_sync(
+        request: Request, job_id: int, csrf_token: str = Form(""), mail_only: bool = Form(False)
+    ):
         session = _session_user(request)
         if not session:
             return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
         _require_csrf(request, session, csrf_token)
-        orch.run_delta_sync(job_id)
+        orch.run_delta_sync(job_id, mail_only=mail_only)
         return RedirectResponse(f"/migrations/{job_id}", status_code=status.HTTP_303_SEE_OTHER)
 
     @app.post("/migrations/{job_id}/complete")

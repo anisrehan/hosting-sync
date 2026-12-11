@@ -1115,3 +1115,105 @@ async def test_extract_loop_recovers_from_503_and_repeated_403(tmp_path, monkeyp
         stage_batch=0,
     )
     assert manifest == {"a": {"size": 1}}
+
+
+@pytest.mark.asyncio
+async def test_run_delta_sync_mail_only_skips_files_and_databases(tmp_path):
+    MockMigrationAdapter.calls = []
+    store = StateStore(db_path=tmp_path / "orch_mail_only.db")
+    src_id = store.create_server("Plesk", ServerAuth(panel_type="plesk", host="s7.example.com", port=8443, username="webcare", password="pw"))
+    dst_id = store.create_server("cPanel", ServerAuth(panel_type="cpanel", host="s75.example.com", port=2087, username="webcare", password="pw"))
+
+    def _forbidden_relay(*_args, **_kwargs):
+        raise AssertionError("files should not be re-transferred during email-only delta sync")
+
+    class StrictDbHelper(MockPhpHelper):
+        async def dump_db(self, db, user, password, host="localhost"):
+            raise AssertionError("databases should not be re-dumped during email-only delta sync")
+
+        async def import_db(self, db, user, password, gz_sql, host="localhost"):
+            raise AssertionError("databases should not be re-imported during email-only delta sync")
+
+    orch = MigrationOrchestrator(
+        store=store,
+        adapter_factory=MockMigrationAdapter,
+        relay_fn=_forbidden_relay,
+        php_helper_factory=StrictDbHelper,
+        imap_sync_fn=_fake_imap_sync,
+        imap_verify_fn=_fake_imap_verify,
+    )
+
+    job_id = await orch.build_plan(src_id, dst_id, "arp.pk", "arp", "arp.pk", "Basic", "auto_generate")
+    store.save_migration_credentials(
+        job_id,
+        {"mailboxes": {"info@arp.pk": {"src_password": "MailPw!", "dst_password": "MailPw!"}}},
+    )
+    for step_name in (
+        "create_account",
+        "provision_databases",
+        "transfer_databases",
+        "create_mailboxes",
+        "sync_mail",
+        "verify",
+    ):
+        store.update_step(job_id, step_name, status="done", progress_pct=100)
+    store.update_step(
+        job_id,
+        "transfer_files",
+        status="done",
+        progress_pct=100,
+        details={"src_manifest": {"wp-config.php": {"size": 10}}},
+    )
+    store.update_step(job_id, "dns_cutover", status="waiting_input", progress_pct=100)
+    store.update_migration_job_status(job_id, "ready_for_cutover")
+
+    orch.run_delta_sync(job_id, mail_only=True)
+    await orch._tasks[job_id]
+
+    job = store.get_migration_job(job_id)
+    assert job.status == "ready_for_cutover"
+    assert ("imap_sync", "info@arp.pk") in MockMigrationAdapter.calls
+    steps = {s.step_name: s for s in store.get_steps(job_id)}
+    assert steps["transfer_files"].status == "done"
+    assert steps["transfer_databases"].status == "done"
+    assert steps["sync_mail"].status == "done"
+    assert steps["verify"].status == "done"
+
+
+@pytest.mark.asyncio
+async def test_sync_mail_reports_copied_and_skipped_message_counts(tmp_path):
+    MockMigrationAdapter.calls = []
+    store = StateStore(db_path=tmp_path / "orch_mail_counts.db")
+    src_id = store.create_server("Plesk", ServerAuth(panel_type="plesk", host="s7.example.com", port=8443, username="webcare", password="pw"))
+    dst_id = store.create_server("cPanel", ServerAuth(panel_type="cpanel", host="s75.example.com", port=2087, username="webcare", password="pw"))
+
+    def _counting_imap_sync(acct_dict, progress_cb, stop_ev):
+        return {"copied": 3, "skipped": 10, "failed": 0, "folders": 2, "error": ""}
+
+    orch = MigrationOrchestrator(
+        store=store,
+        adapter_factory=MockMigrationAdapter,
+        relay_fn=_fake_relay,
+        php_helper_factory=MockPhpHelper,
+        imap_sync_fn=_counting_imap_sync,
+        imap_verify_fn=_fake_imap_verify,
+    )
+
+    job_id = await orch.build_plan(src_id, dst_id, "arp.pk", "arp", "arp.pk", "Basic", "auto_generate")
+    store.save_migration_credentials(
+        job_id,
+        {"mailboxes": {"info@arp.pk": {"src_password": "MailPw!", "dst_password": "MailPw!"}}},
+    )
+    for step_name in ("create_account", "transfer_files", "provision_databases", "transfer_databases", "create_mailboxes"):
+        store.update_step(job_id, step_name, status="done", progress_pct=100)
+    orch.start_job(job_id)
+    await orch._tasks[job_id]
+
+    sync_step = next(s for s in store.get_steps(job_id) if s.step_name == "sync_mail")
+    assert "3 new message(s) copied, 10 already up to date" in sync_step.message
+    assert sync_step.details["copied"] == 3
+    assert sync_step.details["skipped"] == 10
+    assert sync_step.details["failed"] == 0
+    assert sync_step.details["mailboxes"]["info@arp.pk"]["copied"] == 3
+    logs = [ln["message"] for ln in store.get_logs(job_id)]
+    assert any("info@arp.pk: 3 new message(s) copied, 10 already up to date" in msg for msg in logs)

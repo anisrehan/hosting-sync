@@ -270,11 +270,24 @@ class MigrationOrchestrator:
         self.store.update_step(job_id, step_name, status="skipped", progress_pct=100, message="Skipped by user", mark_finished=True)
         self._emit(job_id, "step", {"step": step_name, "status": "skipped", "progress_pct": 100, "message": "Skipped by user"})
 
-    def run_delta_sync(self, job_id: int) -> None:
+    def run_delta_sync(self, job_id: int, *, mail_only: bool = False) -> None:
         if self.is_running(job_id):
             return
         steps = {s.step_name: s for s in self.store.get_steps(job_id)}
-        if not steps or steps["transfer_files"].status not in ("done", "skipped"):
+        if not steps:
+            return
+        if mail_only:
+            if steps["sync_mail"].status == "skipped":
+                return
+            for sname in ("sync_mail", "verify"):
+                if steps[sname].status == "skipped":
+                    continue
+                self.store.update_step(
+                    job_id, sname, status="pending", progress_pct=0, message="Queued for email-only delta sync"
+                )
+            self.start_job(job_id)
+            return
+        if steps["transfer_files"].status not in ("done", "skipped"):
             return
         files = steps["transfer_files"]
         self.store.update_step(
@@ -777,6 +790,10 @@ class MigrationOrchestrator:
                     self._set_step(job_id, "sync_mail", status="running", progress_pct=0, message="Syncing IMAP mailboxes...", mark_started=True)
                     synced = 0
                     skipped_mbs: list[str] = []
+                    total_copied = 0
+                    total_skipped = 0
+                    total_failed = 0
+                    per_mailbox: dict[str, dict] = {}
                     total_mbs = len(mailboxes)
                     for idx, mb in enumerate(mailboxes, start=1):
                         if stop_ev.is_set():
@@ -800,15 +817,45 @@ class MigrationOrchestrator:
                             "dst_email": mb.email,
                             "dst_password": dst_pw,
                         }
-                        await asyncio.to_thread(self._imap_sync_fn, acct_dict, None, stop_ev)
-                        synced += 1
+                        stats = await asyncio.to_thread(self._imap_sync_fn, acct_dict, None, stop_ev)
+                        if isinstance(stats, dict):
+                            per_mailbox[mb.email] = stats
+                            if stats.get("error"):
+                                self._log(
+                                    job_id,
+                                    f"{mb.email}: IMAP sync failed ({stats['error']})",
+                                    "sync_mail",
+                                    level="warning",
+                                    secrets_list=all_secrets,
+                                )
+                                step_msg = f"Failed {mb.email} ({idx}/{total_mbs})"
+                            else:
+                                copied = int(stats.get("copied") or 0)
+                                skipped = int(stats.get("skipped") or 0)
+                                failed = int(stats.get("failed") or 0)
+                                total_copied += copied
+                                total_skipped += skipped
+                                total_failed += failed
+                                synced += 1
+                                mb_msg = f"{copied:,} new message(s) copied, {skipped:,} already up to date"
+                                if failed:
+                                    mb_msg += f", {failed:,} failed"
+                                self._log(job_id, f"{mb.email}: {mb_msg}", "sync_mail", secrets_list=all_secrets)
+                                step_msg = f"Synced {mb.email}: {copied:,} new, {skipped:,} already up to date ({idx}/{total_mbs})"
+                        else:
+                            synced += 1
+                            step_msg = f"Synced {mb.email} ({idx}/{total_mbs})"
                         self._set_step(
                             job_id,
                             "sync_mail",
                             progress_pct=int((idx / total_mbs) * 100),
-                            message=f"Synced {mb.email} ({idx}/{total_mbs})",
+                            message=step_msg,
                         )
                     msg = f"Synced {synced}/{total_mbs} mailbox(es)"
+                    if per_mailbox:
+                        msg += f" — {total_copied:,} new message(s) copied, {total_skipped:,} already up to date"
+                        if total_failed:
+                            msg += f", {total_failed:,} failed"
                     if skipped_mbs:
                         msg += f" (skipped without source IMAP password: {', '.join(skipped_mbs)})"
                     self._log(job_id, msg, "sync_mail", secrets_list=all_secrets)
@@ -818,7 +865,14 @@ class MigrationOrchestrator:
                         status="done",
                         progress_pct=100,
                         message=msg,
-                        details={"synced": synced, "skipped_mailboxes": skipped_mbs},
+                        details={
+                            "synced": synced,
+                            "skipped_mailboxes": skipped_mbs,
+                            "copied": total_copied,
+                            "skipped": total_skipped,
+                            "failed": total_failed,
+                            "mailboxes": per_mailbox,
+                        },
                         mark_finished=True,
                     )
 

@@ -7,6 +7,7 @@ from hostingsync.core.models import (
     Capabilities,
     DatabaseInfo,
     DatabaseUser,
+    DnsCutoverPlan,
     DomainInfo,
     FtpCredentials,
     MailboxInfo,
@@ -354,3 +355,26 @@ def test_web_app_migration_plan_and_runner(tmp_path, monkeypatch):
     }, follow_redirects=False)
     assert result.status_code == 303
     assert store.get_migration_job(1).credentials_map["skip_mailboxes"] == ["rehan@webcare.pk"]
+
+    store.save_migration_dns_cutover(
+        1,
+        DnsCutoverPlan(domain="webcare.pk", source_ip="1.2.3.4", target_ip="5.6.7.8", records_to_update=[]),
+    )
+    for step_name in ("transfer_files", "transfer_databases", "sync_mail", "verify"):
+        store.update_step(1, step_name, status="done", progress_pct=100)
+    store.update_migration_job_status(1, "ready_for_cutover")
+    run_html = client.get("/migrations/1").text
+    assert "Sync Emails Only" in run_html
+    started_before = len(started)
+    mail_only_resp = client.post(
+        "/migrations/1/delta-sync",
+        data={"csrf_token": _extract_csrf(run_html), "mail_only": "true"},
+        follow_redirects=False,
+    )
+    assert mail_only_resp.status_code == 303
+    steps_after = {s.step_name: s for s in store.get_steps(1)}
+    assert steps_after["transfer_files"].status == "done"
+    assert steps_after["transfer_databases"].status == "done"
+    assert steps_after["sync_mail"].status == "pending"
+    assert steps_after["verify"].status == "pending"
+    assert started[started_before:] == [1]

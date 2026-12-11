@@ -176,6 +176,7 @@
       <form method="post" action="/migrations/{{ job.id }}/delta-sync">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <button type="submit" class="btn">Run Final Delta Sync</button>
+        <button type="submit" class="btn" name="mail_only" value="true">Sync Emails Only</button>
       </form>
       <form method="post" action="/migrations/{{ job.id }}/complete">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

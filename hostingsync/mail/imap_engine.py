@@ -339,8 +339,11 @@ def _sync_folder(src: imaplib.IMAP4, dst: imaplib.IMAP4,
                  src_folder: str, dst_folder: Optional[str],
                  account_id: int,
                  progress_cb: Optional[ProgressCallback],
-                 stop_event: threading.Event) -> None:
+                 stop_event: threading.Event) -> dict[str, int]:
     """Copy all messages from one source folder to one destination folder."""
+    copied = 0
+    skipped = 0
+    failed = 0
     target_folder = dst_folder if dst_folder is not None else src_folder
     display_folder = src_folder if src_folder == target_folder else f"{src_folder} -> {target_folder}"
 
@@ -352,7 +355,7 @@ def _sync_folder(src: imaplib.IMAP4, dst: imaplib.IMAP4,
     if status != "OK":
         if progress_cb:
             progress_cb(account_id, src_folder, 0, 0, f"Skipped (cannot select): {src_folder}")
-        return
+        return {"copied": copied, "skipped": skipped, "failed": failed}
 
     total_str = _decode_bytes(data[0]) if data and data[0] else "0"
     try:
@@ -365,17 +368,17 @@ def _sync_folder(src: imaplib.IMAP4, dst: imaplib.IMAP4,
         if progress_cb:
             progress_cb(account_id, target_folder, 0, 0,
                         f"Skipped (cannot select destination): {target_folder}")
-        return
+        return {"copied": copied, "skipped": skipped, "failed": failed}
 
     if total == 0:
         if progress_cb:
             progress_cb(account_id, src_folder, 0, 0, f"Empty folder: {display_folder}")
-        return
+        return {"copied": copied, "skipped": skipped, "failed": failed}
 
     # Fetch all message UIDs from source
     status, uid_data = src.uid("SEARCH", "ALL")
     if status != "OK" or not uid_data or not uid_data[0]:
-        return
+        return {"copied": copied, "skipped": skipped, "failed": failed}
 
     uids = uid_data[0].split()
     total = len(uids)
@@ -387,11 +390,12 @@ def _sync_folder(src: imaplib.IMAP4, dst: imaplib.IMAP4,
         if stop_event.is_set():
             if progress_cb:
                 progress_cb(account_id, src_folder, done, total, "Cancelled")
-            return
+            return {"copied": copied, "skipped": skipped, "failed": failed}
 
         # Fetch full message with flags and original internal date
         status, msg_data = src.uid("FETCH", uid, "(FLAGS INTERNALDATE BODY.PEEK[])")
         if status != "OK" or not msg_data or msg_data[0] is None:
+            failed += 1
             done += 1
             continue
 
@@ -403,6 +407,7 @@ def _sync_folder(src: imaplib.IMAP4, dst: imaplib.IMAP4,
                     break
 
         if not raw_message:
+            failed += 1
             done += 1
             continue
 
@@ -414,6 +419,7 @@ def _sync_folder(src: imaplib.IMAP4, dst: imaplib.IMAP4,
             dedup_key = None
 
         if dedup_key and dedup_key in existing_keys:
+            skipped += 1
             done += 1
             if progress_cb:
                 progress_cb(account_id, src_folder, done, total,
@@ -425,10 +431,14 @@ def _sync_folder(src: imaplib.IMAP4, dst: imaplib.IMAP4,
         # Append message to destination preserving original delivery date
         try:
             append_status, _ = dst.append(dst_quoted, imap_flags, internaldate, raw_message)
-            if append_status == "OK" and dedup_key:
-                existing_keys.add(dedup_key)
+            if append_status == "OK":
+                copied += 1
+                if dedup_key:
+                    existing_keys.add(dedup_key)
+            else:
+                failed += 1
         except Exception:
-            pass  # Do not abort the whole folder on a single message failure
+            failed += 1  # Do not abort the whole folder on a single message failure
 
         done += 1
         if progress_cb:
@@ -438,11 +448,12 @@ def _sync_folder(src: imaplib.IMAP4, dst: imaplib.IMAP4,
     if progress_cb:
         progress_cb(account_id, src_folder, total, total,
                     f"Completed {display_folder} ({total} messages)")
+    return {"copied": copied, "skipped": skipped, "failed": failed}
 
 
 def sync_account(account: dict,
                  progress_cb: Optional[ProgressCallback],
-                 stop_event: threading.Event) -> None:
+                 stop_event: threading.Event) -> dict:
     """
     Sync a single account dict (as returned by database.get_account or
     database.get_accounts) from source to destination.
@@ -452,6 +463,7 @@ def sync_account(account: dict,
               dst_host, dst_port, dst_ssl, dst_email, dst_password
     """
     account_id = account["id"]
+    totals: dict = {"copied": 0, "skipped": 0, "failed": 0, "folders": 0, "error": ""}
     try:
         if progress_cb:
             progress_cb(account_id, "", 0, 0, "Connecting to source…")
@@ -474,7 +486,7 @@ def sync_account(account: dict,
         if stop_event.is_set():
             src.logout()
             dst.logout()
-            return
+            return totals
 
         src_folders = _list_folders(src)
         if not src_folders:
@@ -495,7 +507,11 @@ def sync_account(account: dict,
             if stop_event.is_set():
                 break
             dst_folder = _map_folder_name(src_folder, src_ns, dst_ns, dst_folders)
-            _sync_folder(src, dst, src_folder.name, dst_folder, account_id, progress_cb, stop_event)
+            res = _sync_folder(src, dst, src_folder.name, dst_folder, account_id, progress_cb, stop_event)
+            totals["copied"] += res["copied"]
+            totals["skipped"] += res["skipped"]
+            totals["failed"] += res["failed"]
+            totals["folders"] += 1
 
         src.logout()
         dst.logout()
@@ -507,8 +523,11 @@ def sync_account(account: dict,
                 progress_cb(account_id, "", 0, 0, "Done ✓")
 
     except Exception as e:
+        totals["error"] = str(e)
         if progress_cb:
             progress_cb(account_id, "", 0, 0, f"Error: {e}")
+
+    return totals
 
 
 class SyncManager:

@@ -272,10 +272,11 @@ class TestEnsureAndSyncFolder(unittest.TestCase):
 
         stop_event = threading.Event()
         progress = []
-        _sync_folder(
+        stats = _sync_folder(
             src, dst, "INBOX.pknic.net.pk", "INBOX.pknic.net.pk",
             1, lambda *a: progress.append(a), stop_event
         )
+        self.assertEqual(stats, {"copied": 0, "skipped": 1, "failed": 0})
 
         # Two chunked FETCH calls (200 + 50)
         fetch_calls = [c for c in dst.uid.call_args_list if c[0][0] == "FETCH"]
@@ -303,7 +304,8 @@ class TestEnsureAndSyncFolder(unittest.TestCase):
         dst.uid.return_value = ("OK", [b""])
         dst.append.return_value = ("OK", [b"APPEND completed"])
 
-        _sync_folder(src, dst, "INBOX.Pak Angels", "INBOX.Pak Angels", 1, None, threading.Event())
+        stats = _sync_folder(src, dst, "INBOX.Pak Angels", "INBOX.Pak Angels", 1, None, threading.Event())
+        self.assertEqual(stats, {"copied": 1, "skipped": 0, "failed": 0})
         dst.append.assert_called_once_with(
             '"INBOX.Pak Angels"',
             "(\\Seen)",
