@@ -139,7 +139,7 @@
     <div class="cap-list">
       <div class="cap-item"><strong>Files:</strong> {{ "OK" if job.report.files_ok else "Issues" }} ({{ job.report.files_checked }} checked)</div>
       <div class="cap-item"><strong>Databases:</strong> {{ "OK" if job.report.db_ok else "Issues" }} ({{ job.report.db_tables | length }} DBs)</div>
-      <div class="cap-item"><strong>Mail:</strong> {{ "OK" if job.report.mail_ok else "Issues" }} ({{ job.report.mail_folders | length }} mailboxes)</div>
+      <div class="cap-item"><strong>Mail:</strong> {{ job.report.mail_status or "Not verified (rerun verification)" }}</div>
     </div>
   </div>
   {% endif %}

@@ -60,3 +60,12 @@ def test_build_cutover_plan():
     assert len(plan.records_to_update) == 3
     assert plan.records_to_update[0]["new_value"] == "198.51.100.20"
     assert "198.51.100.20" in plan.records_to_update[1]["new_value"]
+
+
+def test_legacy_report_does_not_promise_mail_was_verified():
+    from hostingsync.core.models import VerificationReport
+
+    report = VerificationReport(mail_ok=True, summary="Files: OK | DBs: OK | Mail: OK")
+    assert report.mail_ok is False
+    assert report.mail_status == "Not verified (rerun verification)"
+    assert report.summary.endswith(f"Mail: {report.mail_status}")

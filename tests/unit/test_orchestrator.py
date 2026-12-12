@@ -1118,7 +1118,16 @@ async def test_extract_loop_recovers_from_503_and_repeated_403(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_run_delta_sync_mail_only_skips_files_and_databases(tmp_path):
+@pytest.mark.parametrize("case, expected_status", [
+    ("verified_zero_new", "OK"),
+    ("no_source_password", "Not verified"),
+    ("explicit_skip", "Not verified"),
+    ("one_skipped", "Partial"),
+    ("folder_error", "Partial"),
+    ("message_failure", "Partial"),
+    ("verification_failed", "Partial"),
+])
+async def test_run_delta_sync_mail_only_skips_files_and_databases(tmp_path, case, expected_status):
     MockMigrationAdapter.calls = []
     store = StateStore(db_path=tmp_path / "orch_mail_only.db")
     src_id = store.create_server("Plesk", ServerAuth(panel_type="plesk", host="s7.example.com", port=8443, username="webcare", password="pw"))
@@ -1134,20 +1143,44 @@ async def test_run_delta_sync_mail_only_skips_files_and_databases(tmp_path):
         async def import_db(self, db, user, password, gz_sql, host="localhost"):
             raise AssertionError("databases should not be re-imported during email-only delta sync")
 
+    def _sync(acct, progress_cb, stop_ev):
+        _fake_imap_sync(acct, progress_cb, stop_ev)
+        result = {"copied": 0, "skipped": 3, "failed": 0}
+        if case == "folder_error":
+            result["folder_errors"] = {"Archive": "Cannot select source folder"}
+        if case == "message_failure":
+            result["failed"] = 1
+        return result
+
+    def _verify(src, dst, creds):
+        assert case not in ("no_source_password", "explicit_skip")
+        if case == "verification_failed":
+            return {"ok": False, "mailboxes": {"info@arp.pk": {"ok": False}}}
+        return _fake_imap_verify(src, dst, creds)
+
+    class MailAdapter(MockMigrationAdapter):
+        async def describe_account(self, account_id):
+            detail = await super().describe_account(account_id)
+            if case == "one_skipped":
+                detail.mailboxes.append(MailboxInfo(email="later@arp.pk"))
+            return detail
+
     orch = MigrationOrchestrator(
         store=store,
-        adapter_factory=MockMigrationAdapter,
+        adapter_factory=MailAdapter,
         relay_fn=_forbidden_relay,
         php_helper_factory=StrictDbHelper,
-        imap_sync_fn=_fake_imap_sync,
-        imap_verify_fn=_fake_imap_verify,
+        imap_sync_fn=_sync,
+        imap_verify_fn=_verify,
     )
 
     job_id = await orch.build_plan(src_id, dst_id, "arp.pk", "arp", "arp.pk", "Basic", "auto_generate")
-    store.save_migration_credentials(
-        job_id,
-        {"mailboxes": {"info@arp.pk": {"src_password": "MailPw!", "dst_password": "MailPw!"}}},
-    )
+    credentials = {"mailboxes": {"info@arp.pk": {"src_password": "test-password"}}}
+    if case == "no_source_password":
+        credentials = {"mailboxes": {}}
+    if case == "explicit_skip":
+        credentials["skip_mailboxes"] = ["info@arp.pk"]
+    store.save_migration_credentials(job_id, credentials)
     for step_name in (
         "create_account",
         "provision_databases",
@@ -1172,7 +1205,14 @@ async def test_run_delta_sync_mail_only_skips_files_and_databases(tmp_path):
 
     job = store.get_migration_job(job_id)
     assert job.status == "ready_for_cutover"
-    assert ("imap_sync", "info@arp.pk") in MockMigrationAdapter.calls
+    skipped = case in ("no_source_password", "explicit_skip")
+    assert (("imap_sync", "info@arp.pk") in MockMigrationAdapter.calls) is not skipped
+    assert job.report.mail_status == expected_status
+    assert job.report.mail_ok == (expected_status == "OK")
+    assert job.report.summary.endswith(f"Mail: {expected_status}")
+    assert job.report.skipped_mailboxes == (
+        ["info@arp.pk"] if skipped else ["later@arp.pk"] if case == "one_skipped" else []
+    )
     steps = {s.step_name: s for s in store.get_steps(job_id)}
     assert steps["transfer_files"].status == "done"
     assert steps["transfer_databases"].status == "done"

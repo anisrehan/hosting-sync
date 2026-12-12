@@ -794,6 +794,7 @@ class MigrationOrchestrator:
                     total_skipped = 0
                     total_failed = 0
                     per_mailbox: dict[str, dict] = {}
+                    incomplete_mbs: list[str] = []
                     total_mbs = len(mailboxes)
                     for idx, mb in enumerate(mailboxes, start=1):
                         if stop_ev.is_set():
@@ -821,6 +822,7 @@ class MigrationOrchestrator:
                         if isinstance(stats, dict):
                             per_mailbox[mb.email] = stats
                             if stats.get("error"):
+                                incomplete_mbs.append(mb.email)
                                 self._log(
                                     job_id,
                                     f"{mb.email}: IMAP sync failed ({stats['error']})",
@@ -836,12 +838,20 @@ class MigrationOrchestrator:
                                 total_copied += copied
                                 total_skipped += skipped
                                 total_failed += failed
-                                synced += 1
+                                folder_errors = stats.get("folder_errors") or {}
+                                incomplete = bool(failed or folder_errors)
+                                if incomplete:
+                                    incomplete_mbs.append(mb.email)
+                                else:
+                                    synced += 1
                                 mb_msg = f"{copied:,} new message(s) copied, {skipped:,} already up to date"
                                 if failed:
                                     mb_msg += f", {failed:,} failed"
-                                self._log(job_id, f"{mb.email}: {mb_msg}", "sync_mail", secrets_list=all_secrets)
-                                step_msg = f"Synced {mb.email}: {copied:,} new, {skipped:,} already up to date ({idx}/{total_mbs})"
+                                if folder_errors:
+                                    mb_msg += f", {len(folder_errors):,} folder(s) failed"
+                                self._log(job_id, f"{mb.email}: {mb_msg}", "sync_mail",
+                                          level="warning" if incomplete else "info", secrets_list=all_secrets)
+                                step_msg = f"{mb.email}: {mb_msg} ({idx}/{total_mbs})"
                         else:
                             synced += 1
                             step_msg = f"Synced {mb.email} ({idx}/{total_mbs})"
@@ -856,6 +866,8 @@ class MigrationOrchestrator:
                         msg += f" — {total_copied:,} new message(s) copied, {total_skipped:,} already up to date"
                         if total_failed:
                             msg += f", {total_failed:,} failed"
+                    if incomplete_mbs:
+                        msg += f" ({len(incomplete_mbs)} mailbox(es) incomplete)"
                     if skipped_mbs:
                         msg += f" (skipped without source IMAP password: {', '.join(skipped_mbs)})"
                     self._log(job_id, msg, "sync_mail", secrets_list=all_secrets)
@@ -899,8 +911,29 @@ class MigrationOrchestrator:
                 mail_res = (
                     await asyncio.to_thread(self._imap_verify_fn, src_srv.auth.host, dst_srv.auth.host, mb_creds)
                     if mb_creds
-                    else {"ok": True, "mailboxes": {}}
+                    else {"ok": False, "mailboxes": {}}
                 )
+                sync_step = cur_steps["sync_mail"]
+                sync_results = sync_step.details.get("mailboxes", {})
+                skipped_for_report = (
+                    skipped_mailboxes
+                    | set(sync_step.details.get("skipped_mailboxes", []))
+                    | ({mb.email for mb in mailboxes} - {mb["email"] for mb in mb_creds})
+                )
+                sync_issues = any(
+                    stats.get("error") or stats.get("failed") or stats.get("folder_errors")
+                    for stats in sync_results.values()
+                ) or bool(sync_step.details.get("failed"))
+                verified = mail_res["mailboxes"]
+                if not mailboxes and not skipped_for_report:
+                    mail_status = "Not applicable"
+                elif not mb_creds:
+                    mail_status = "Not verified"
+                elif (skipped_for_report or sync_issues or not mail_res["ok"]
+                      or not all(verified.get(mb["email"], {}).get("ok") for mb in mb_creds)):
+                    mail_status = "Partial"
+                else:
+                    mail_status = "OK"
 
                 report = VerificationReport(
                     files_ok=file_res["ok"],
@@ -908,16 +941,15 @@ class MigrationOrchestrator:
                     files_mismatched=file_res["mismatched"],
                     db_ok=db_res["ok"],
                     db_tables=db_res["databases"],
-                    mail_ok=mail_res["ok"],
+                    mail_ok=mail_status == "OK",
+                    mail_status=mail_status,
                     mail_folders=mail_res["mailboxes"],
                     skipped_databases=sorted(skipped_databases),
-                    skipped_mailboxes=sorted(
-                        skipped_mailboxes | set(cur_steps["sync_mail"].details.get("skipped_mailboxes", []))
-                    ),
+                    skipped_mailboxes=sorted(skipped_for_report),
                     summary=(
                         f"Files: {'OK' if file_res['ok'] else 'WARN'} ({file_res['checked']} checked) | "
                         f"DBs: {'OK' if db_res['ok'] else 'WARN'} | "
-                        f"Mail: {'OK' if mail_res['ok'] else 'WARN'}"
+                        f"Mail: {mail_status}"
                     ),
                     generated_at=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ"),
                 )

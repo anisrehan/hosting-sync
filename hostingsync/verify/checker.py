@@ -1,5 +1,9 @@
 """Verification helpers for migrated files, databases, and mailboxes."""
-from hostingsync.mail.imap_engine import _connect, _list_folders, _quote_mailbox
+from contextlib import ExitStack
+
+from hostingsync.mail.imap_engine import (
+    _connect, _get_personal_namespace, _list_folders, _map_folder_name, _quote_mailbox,
+)
 
 
 def file_needs_copy(source: dict, target: dict, previous: dict) -> bool:
@@ -73,23 +77,24 @@ def verify_databases(
     return {"ok": all_ok, "databases": details}
 
 
-def _folder_counts(host: str, port: int, ssl: bool, email_addr: str, password: str) -> dict[str, int]:
-    conn = _connect(host, port, ssl, email_addr, password)
-    counts: dict[str, int] = {}
+def _logout(conn) -> None:
     try:
-        for folder in _list_folders(conn):
-            st, data = conn.select(_quote_mailbox(folder.name), readonly=True)
-            if st == "OK" and data and data[0]:
-                try:
-                    counts[folder.name] = int(data[0].decode("utf-8", errors="replace"))
-                except ValueError:
-                    counts[folder.name] = 0
-    finally:
-        try:
-            conn.logout()
-        except Exception:
-            pass
-    return counts
+        conn.logout()
+    except Exception:
+        pass
+
+
+def _folder_count(conn, name: str) -> int:
+    status, data = conn.select(_quote_mailbox(name), readonly=True)
+    if status != "OK":
+        raise ValueError("Cannot select folder")
+    try:
+        count = int(data[0])
+        if count < 0:
+            raise ValueError
+        return count
+    except (TypeError, ValueError, IndexError):
+        raise ValueError("Invalid folder message count") from None
 
 
 def verify_mailboxes_imap(
@@ -99,8 +104,7 @@ def verify_mailboxes_imap(
     port: int = 993,
     use_ssl: bool = True,
 ) -> dict:
-    """Compare per-folder message counts between source and destination mailboxes read-only."""
-    all_ok = True
+    """Check each source folder against its mapped destination using counts only."""
     results: dict[str, dict] = {}
     for mb in mailbox_creds:
         addr = mb["email"]
@@ -108,25 +112,52 @@ def verify_mailboxes_imap(
         dst_pw = mb.get("dst_password") or src_pw
         if not src_pw or not dst_pw:
             results[addr] = {"ok": False, "error": "Missing credentials for verification"}
-            all_ok = False
             continue
         try:
-            src_counts = _folder_counts(src_host, port, use_ssl, addr, src_pw)
-            dst_counts = _folder_counts(dst_host, port, use_ssl, addr, dst_pw)
-            src_total = sum(src_counts.values())
-            dst_total = sum(dst_counts.values())
-            ok = dst_total >= src_total
-            if not ok:
-                all_ok = False
-            results[addr] = {
-                "ok": ok,
-                "src_total": src_total,
-                "dst_total": dst_total,
-                "src_folders": len(src_counts),
-                "dst_folders": len(dst_counts),
-            }
+            with ExitStack() as cleanup:
+                src = _connect(src_host, port, use_ssl, addr, src_pw)
+                cleanup.callback(_logout, src)
+                dst = _connect(dst_host, port, use_ssl, addr, dst_pw)
+                cleanup.callback(_logout, dst)
+                src_folders = _list_folders(src, strict=True)
+                dst_folders = _list_folders(dst, strict=True)
+                if not src_folders:
+                    raise RuntimeError("No selectable source folders")
+                src_ns = _get_personal_namespace(src, src_folders)
+                dst_ns = _get_personal_namespace(dst, dst_folders)
+                issues = {}
+                seen_targets = set()
+                src_total = dst_total = checked = 0
+                for folder in src_folders:
+                    target = _map_folder_name(folder, src_ns, dst_ns, dst_folders)
+                    try:
+                        if target in seen_targets:
+                            raise ValueError(f"Multiple source folders map to {target}")
+                        seen_targets.add(target)
+                        src_count = _folder_count(src, folder.name)
+                    except ValueError as exc:
+                        issues[folder.name] = f"Source: {exc}"
+                        continue
+                    try:
+                        dst_count = _folder_count(dst, target)
+                    except ValueError as exc:
+                        issues[folder.name] = f"Destination ({target}): {exc}"
+                        continue
+                    src_total += src_count
+                    dst_total += dst_count
+                    checked += 1
+                    if dst_count < src_count:
+                        issues[folder.name] = f"Destination ({target}): {dst_count} vs {src_count} source messages"
+                results[addr] = {
+                    "ok": not issues,
+                    "src_total": src_total,
+                    "dst_total": dst_total,
+                    "src_folders": len(src_folders),
+                    "dst_folders": len(dst_folders),
+                    "folders_checked": checked,
+                    "folder_issues": issues,
+                }
         except Exception as exc:
-            all_ok = False
             results[addr] = {"ok": False, "error": str(exc)}
 
-    return {"ok": all_ok, "mailboxes": results}
+    return {"ok": bool(results) and all(result["ok"] for result in results.values()), "mailboxes": results}

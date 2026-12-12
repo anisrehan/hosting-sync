@@ -12,6 +12,7 @@ from hostingsync.core.models import (
     FtpCredentials,
     MailboxInfo,
     ServerAuth,
+    VerificationReport,
 )
 from hostingsync.core.orchestrator import MigrationOrchestrator
 from hostingsync.web.app import create_app
@@ -365,6 +366,22 @@ def test_web_app_migration_plan_and_runner(tmp_path, monkeypatch):
     store.update_migration_job_status(1, "ready_for_cutover")
     run_html = client.get("/migrations/1").text
     assert "Sync Emails Only" in run_html
+
+
+    store.save_migration_report(
+        1, VerificationReport(
+            mail_status="Not verified",
+            skipped_mailboxes=["mail@example.test"],
+            summary="Files: OK | DBs: OK | Mail: Not verified",
+        ),
+    )
+    run_html = client.get("/migrations/1").text
+    assert "<strong>Mail:</strong> Not verified" in run_html
+    assert "Skipped mailboxes mail@example.test" in run_html
+    report_json = client.get("/api/migrations/1/report.json").json()
+    assert report_json["report"]["mail_status"] == "Not verified"
+    assert report_json["report"]["mail_ok"] is False
+
     started_before = len(started)
     mail_only_resp = client.post(
         "/migrations/1/delta-sync",

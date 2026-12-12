@@ -122,16 +122,21 @@ def _connect(host: str, port: int, use_ssl: bool,
     return conn
 
 
-def _list_folders(conn: imaplib.IMAP4, *, include_noselect: bool = False) -> list[FolderInfo]:
+def _list_folders(conn: imaplib.IMAP4, *, include_noselect: bool = False,
+                  strict: bool = False) -> list[FolderInfo]:
     """Return parsed FolderInfo entries from the server, preserving order."""
     status, folder_list = conn.list()
     if status != "OK" or not folder_list:
+        if strict:
+            raise RuntimeError("IMAP folder list unavailable")
         return []
     folders: list[FolderInfo] = []
     seen: set[str] = set()
     for item in folder_list:
         info = _parse_list_entry(item)
         if info is None:
+            if strict and item is not None:
+                raise RuntimeError("Invalid IMAP folder listing")
             continue
         if not include_noselect and info.has_flag("\\Noselect"):
             continue
@@ -308,7 +313,9 @@ def _fetch_existing_dedup_keys(dst: imaplib.IMAP4) -> set[str]:
     """Collect deduplication keys for all messages already in the selected dst folder."""
     existing_keys: set[str] = set()
     dst_status, dst_uid_data = dst.uid("SEARCH", "ALL")
-    if dst_status != "OK" or not dst_uid_data or not dst_uid_data[0]:
+    if dst_status != "OK" or not dst_uid_data or dst_uid_data[0] is None:
+        raise ValueError("Cannot obtain destination message UIDs")
+    if not dst_uid_data[0]:
         return existing_keys
 
     dst_uids = dst_uid_data[0].split()
@@ -323,7 +330,7 @@ def _fetch_existing_dedup_keys(dst: imaplib.IMAP4) -> set[str]:
             "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID DATE FROM TO SUBJECT)])",
         )
         if hdr_status != "OK" or not hdr_data:
-            continue
+            raise ValueError("Cannot read destination headers for deduplication")
         for part in hdr_data:
             if isinstance(part, tuple) and len(part) >= 2 and part[1]:
                 raw_hdr = bytes(part[1]) if isinstance(part[1], (bytes, bytearray, memoryview)) else b""
@@ -339,7 +346,7 @@ def _sync_folder(src: imaplib.IMAP4, dst: imaplib.IMAP4,
                  src_folder: str, dst_folder: Optional[str],
                  account_id: int,
                  progress_cb: Optional[ProgressCallback],
-                 stop_event: threading.Event) -> dict[str, int]:
+                 stop_event: threading.Event) -> dict:
     """Copy all messages from one source folder to one destination folder."""
     copied = 0
     skipped = 0
@@ -347,28 +354,28 @@ def _sync_folder(src: imaplib.IMAP4, dst: imaplib.IMAP4,
     target_folder = dst_folder if dst_folder is not None else src_folder
     display_folder = src_folder if src_folder == target_folder else f"{src_folder} -> {target_folder}"
 
+    def folder_failure(reason: str) -> dict:
+        if progress_cb:
+            progress_cb(account_id, src_folder, 0, 0, f"{display_folder}: {reason}")
+        return {"copied": copied, "skipped": skipped, "failed": failed, "folder_error": reason}
+
     src_quoted = _quote_mailbox(src_folder)
     dst_quoted = _quote_mailbox(target_folder)
 
     # Select folder on source
     status, data = src.select(src_quoted, readonly=True)
     if status != "OK":
-        if progress_cb:
-            progress_cb(account_id, src_folder, 0, 0, f"Skipped (cannot select): {src_folder}")
-        return {"copied": copied, "skipped": skipped, "failed": failed}
-
-    total_str = _decode_bytes(data[0]) if data and data[0] else "0"
+        return folder_failure("Cannot select source folder")
     try:
-        total = int(total_str)
-    except ValueError:
-        total = 0
+        total = int(data[0])
+        if total < 0:
+            raise ValueError
+    except (TypeError, ValueError, IndexError):
+        return folder_failure("Invalid source message count")
 
-    # Ensure destination folder exists and is selectable (even if empty on source)
+    # Ensure even an empty source folder exists at the destination.
     if not _ensure_folder(dst, target_folder):
-        if progress_cb:
-            progress_cb(account_id, target_folder, 0, 0,
-                        f"Skipped (cannot select destination): {target_folder}")
-        return {"copied": copied, "skipped": skipped, "failed": failed}
+        return folder_failure("Cannot select destination folder")
 
     if total == 0:
         if progress_cb:
@@ -377,13 +384,16 @@ def _sync_folder(src: imaplib.IMAP4, dst: imaplib.IMAP4,
 
     # Fetch all message UIDs from source
     status, uid_data = src.uid("SEARCH", "ALL")
-    if status != "OK" or not uid_data or not uid_data[0]:
-        return {"copied": copied, "skipped": skipped, "failed": failed}
+    if status != "OK" or not uid_data or not uid_data[0] or not uid_data[0].split():
+        return folder_failure("Cannot obtain source message UIDs")
 
     uids = uid_data[0].split()
     total = len(uids)
 
-    existing_keys = _fetch_existing_dedup_keys(dst)
+    try:
+        existing_keys = _fetch_existing_dedup_keys(dst)
+    except ValueError as exc:
+        return folder_failure(str(exc))
 
     done = 0
     for uid in uids:
@@ -464,6 +474,7 @@ def sync_account(account: dict,
     """
     account_id = account["id"]
     totals: dict = {"copied": 0, "skipped": 0, "failed": 0, "folders": 0, "error": ""}
+    src = dst = None
     try:
         if progress_cb:
             progress_cb(account_id, "", 0, 0, "Connecting to source…")
@@ -484,14 +495,12 @@ def sync_account(account: dict,
         )
 
         if stop_event.is_set():
-            src.logout()
-            dst.logout()
             return totals
 
-        src_folders = _list_folders(src)
+        src_folders = _list_folders(src, strict=True)
         if not src_folders:
-            src_folders = [FolderInfo(name="INBOX", delimiter="", flags=())]
-        dst_folders = _list_folders(dst)
+            raise RuntimeError("No selectable source folders")
+        dst_folders = _list_folders(dst, strict=True)
 
         src_ns = _get_personal_namespace(src, src_folders)
         dst_ns = _get_personal_namespace(dst, dst_folders)
@@ -511,14 +520,16 @@ def sync_account(account: dict,
             totals["copied"] += res["copied"]
             totals["skipped"] += res["skipped"]
             totals["failed"] += res["failed"]
-            totals["folders"] += 1
-
-        src.logout()
-        dst.logout()
+            if res.get("folder_error"):
+                totals.setdefault("folder_errors", {})[src_folder.name] = res["folder_error"]
+            else:
+                totals["folders"] += 1
 
         if progress_cb:
             if stop_event.is_set():
                 progress_cb(account_id, "", 0, 0, "Stopped")
+            elif totals["failed"] or totals.get("folder_errors"):
+                progress_cb(account_id, "", 0, 0, "Done with mail sync warnings")
             else:
                 progress_cb(account_id, "", 0, 0, "Done ✓")
 
@@ -526,6 +537,13 @@ def sync_account(account: dict,
         totals["error"] = str(e)
         if progress_cb:
             progress_cb(account_id, "", 0, 0, f"Error: {e}")
+    finally:
+        for conn in (src, dst):
+            if conn is not None:
+                try:
+                    conn.logout()
+                except Exception:
+                    pass
 
     return totals
 

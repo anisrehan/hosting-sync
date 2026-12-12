@@ -1,6 +1,6 @@
 """Canonical data models for hosting-sync."""
 from typing import Any, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 PanelType = Literal["cpanel", "plesk"]
 AuthMethod = Literal["login", "token"]
@@ -165,11 +165,21 @@ class VerificationReport(BaseModel):
     db_ok: bool = False
     db_tables: dict[str, Any] = Field(default_factory=dict)
     mail_ok: bool = False
+    mail_status: str = ""
     mail_folders: dict[str, Any] = Field(default_factory=dict)
     skipped_databases: list[str] = Field(default_factory=list)
     skipped_mailboxes: list[str] = Field(default_factory=list)
     summary: str = ""
     generated_at: str = ""
+
+    @model_validator(mode="after")
+    def mark_legacy_mail_report_unverified(self):
+        if not self.mail_status:
+            self.mail_ok = False
+            self.mail_status = "Not verified (rerun verification)"
+            if " | Mail: " in self.summary:
+                self.summary = self.summary.rsplit(" | Mail: ", 1)[0] + f" | Mail: {self.mail_status}"
+        return self
 
 
 class DnsCutoverPlan(BaseModel):
